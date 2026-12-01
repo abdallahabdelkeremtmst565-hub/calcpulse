@@ -1,5 +1,5 @@
 #!/bin/sh
-# Deterministic real-browser test of the Umami bridge. Four pages load in
+# Deterministic real-browser test of the Umami bridge. Six pages load in
 # headless Chrome against a live CalcPulse server, a pinned stand-in of the
 # Umami v2 script (fixtures/umami.js, fetched from nowhere, so an Umami deploy
 # cannot break this build) and a local stand-in Umami collector:
@@ -8,6 +8,10 @@
 #   page C: CalcPulse, then a late foreign replacement of window.umami
 #   page D: window.umami made non-configurable before CalcPulse loads, so the
 #           defineProperty-refused fallback path is what bridges it
+#   pages E, F: the same two load orders with the REAL Umami v2 release file
+#           (fixtures/umami-v2-release.js, 9,490 bytes, fetched from cloud.umami.is/script.js
+#           on 2026-12-01 and pinned by sha256 in fixtures/umami-v2-release.sha256; the build
+#           fails if the file changes, so no network is needed and a refresh is deliberate)
 # Every page must deliver pageview, calc_start and calc_result to CalcPulse.
 # Pages B, C and D must deliver the tracked event to Umami exactly once. Page A
 # is the documented limitation: the real Umami v2 keeps an existing window.umami,
@@ -20,6 +24,8 @@ D=$(mktemp -d)
 trap 'kill $SRV $STATIC $COLL 2>/dev/null; rm -rf "$D"' EXIT
 cp tracker.js "$D/t.js"
 cp fixtures/umami.js "$D/umami.js"
+(cd fixtures && sha256sum -c umami-v2-release.sha256 >/dev/null) || { echo "pinned Umami release file changed"; exit 1; }
+cp fixtures/umami-v2-release.js "$D/umami-real.js"
 SCRIPT='<script>addEventListener("load",function(){setTimeout(function(){var el=document.querySelector("input");el.value="12000";el.dispatchEvent(new Event("input",{bubbles:true}));umami.track("calculator-result",{balance:12000})},400)})</script>'
 INPUT='<main><input aria-label="loan amount" value="10000"></main>'
 # A foreign script's own delivery to the stand-in Umami collector (pages C and D).
@@ -28,6 +34,20 @@ cat > "$D/pageA.html" <<HTML
 <!doctype html><meta charset=utf-8><title>A: calcpulse first</title>
 <script src="/t.js" data-site="bridge-a" data-host="http://127.0.0.1:8090"></script>
 <script src="/umami.js" data-website-id="bridge-a" data-host="http://127.0.0.1:8092"></script>
+$INPUT
+$SCRIPT
+HTML
+cat > "$D/pageE.html" <<HTML
+<!doctype html><meta charset=utf-8><title>E: calcpulse first, real Umami release</title>
+<script src="/t.js" data-site="bridge-e" data-host="http://127.0.0.1:8090"></script>
+<script src="/umami-real.js" data-website-id="bridge-e" data-host-url="http://127.0.0.1:8092"></script>
+$INPUT
+$SCRIPT
+HTML
+cat > "$D/pageF.html" <<HTML
+<!doctype html><meta charset=utf-8><title>F: real Umami release first</title>
+<script src="/umami-real.js" data-website-id="bridge-f" data-host-url="http://127.0.0.1:8092"></script>
+<script src="/t.js" data-site="bridge-f" data-host="http://127.0.0.1:8090"></script>
 $INPUT
 $SCRIPT
 HTML
@@ -60,9 +80,9 @@ ULOG="$D/umami.log" node --no-warnings --input-type=module -e "
 import http from 'node:http';import fs from 'node:fs';
 http.createServer((q,r)=>{let b='';q.on('data',c=>b+=c);q.on('end',()=>{
   if(q.url=='/api/send'){try{const p=JSON.parse(b).payload;fs.appendFileSync(process.env.ULOG,p.website+' '+p.name+'\n')}catch{}}
-  r.writeHead(204,{'access-control-allow-origin':'*'});r.end();});}).listen(8092,'127.0.0.1');" & COLL=$!
+  r.writeHead(204,{'access-control-allow-origin':'*','access-control-allow-headers':'*','access-control-allow-methods':'POST,OPTIONS'});r.end();});}).listen(8092,'127.0.0.1');" & COLL=$!
 sleep 2
-for P in A B C D; do
+for P in A B C D E F; do
   google-chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --user-data-dir="$D/prof$P" --virtual-time-budget=8000 --dump-dom "http://127.0.0.1:8085/page$P.html" >/dev/null 2>&1 || true
 done
 sleep 1
@@ -70,19 +90,20 @@ DB="$D/db" ULOG="$D/umami.log" node --no-warnings --input-type=module -e "
 import {DatabaseSync} from 'node:sqlite';import fs from 'node:fs';
 const db=new DatabaseSync(process.env.DB);
 let bad=0;
-for (const site of ['bridge-a','bridge-b','bridge-c','bridge-d']) {
+for (const site of ['bridge-a','bridge-b','bridge-c','bridge-d','bridge-e','bridge-f']) {
   const names=db.prepare('select name,count(*) n from ev where site=? group by name').all(site);
   const have=Object.fromEntries(names.map(x=>[x.name,x.n]));
   const missing=['pageview','calc_start','calc_result'].filter(n=>have[n]!==1);
   console.log(site,'-> calcpulse',JSON.stringify(have),missing.length?'NOT EXACTLY ONE of: '+missing:'ok (exactly one each)');
   if (missing.length) bad=1;
 }
+const WANT_E=0; // real release, CalcPulse first: umami.track stays with CalcPulse (the documented limit); Umami still sends its own pageview
 const um=fs.existsSync(process.env.ULOG)?fs.readFileSync(process.env.ULOG,'utf8').trim().split('\n').filter(Boolean):[];
 console.log('umami collector got:',JSON.stringify(um));
-for (const [site,want] of [['bridge-a',0],['bridge-b',1],['bridge-c',1],['bridge-d',1]]) {
+for (const [site,want] of [['bridge-a',0],['bridge-b',1],['bridge-c',1],['bridge-d',1],['bridge-e',WANT_E],['bridge-f',1]]) {
   const n=um.filter(l=>l==site+' calculator-result').length;
   console.log(site,'-> umami',n==want?'ok ('+n+' delivery, as documented)':'WRONG: '+n+' deliveries, want '+want);
   if (n!=want) bad=1;
 }
 process.exit(bad);"
-echo 'bridge browser test: exact delivery counts hold on all four pages'
+echo 'bridge browser test: exact delivery counts hold on all six pages'

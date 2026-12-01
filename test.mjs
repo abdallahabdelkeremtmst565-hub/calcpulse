@@ -422,8 +422,9 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  await fetch('http://127.0.0.1:8172/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'vc',u:'/new',n:'pageview'})});
  await sleep(200);
  const hz=await (await fetch('http://127.0.0.1:8172/api/health',{headers:H})).json();
- check('size pause lifts after eviction by itself (VACUUM ran, file shrank, intake accepts events)',[mb<0.5,hz.intake_paused,hz.counters.vacuums>=1,hz.counters.dropped],[true,false,true,0]);
- pv2.kill()}
+ check('size pause lifts after eviction by itself (incremental vacuum ran, file shrank, intake accepts events)',[mb<0.5,hz.intake_paused,hz.counters.vacuums>=1,hz.counters.dropped],[true,false,true,0]);
+ pv2.kill();await sleep(200)
+ {const d=new DatabaseSync(vdb2);check('legacy database was converted to incremental vacuum at start-up',d.prepare('pragma auto_vacuum').get().auto_vacuum,2);d.close()}}
 
 
 // ---- v0.13: IPv6 /64 keying, per-site cap override, flood hint, batched writes keep exact counts
@@ -466,6 +467,56 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  check('path cap trips and compactions are counted',[hj.counters.pathsCapped>=1,hj.counters.pathsCompacted>=1],[true,true]);
  check('health response carries the security headers',['x-content-type-options','x-frame-options','content-security-policy','referrer-policy'].every(h=>hz.headers.get(h)),true);
  pp.kill()}
+
+// ---- v0.14: /48 limits, eviction by lowest count, fail-fast on write errors
+{const p48=await boot(8167,{...SEC,TRUST_PROXY:'1',PROXY_SECRET:GPX,RATE_PER_MIN:'5',SITE_RATE_PER_MIN:'1000000'});
+ const e48=ip=>fetch('http://127.0.0.1:8167/e',{method:'POST',headers:{...PX,'user-agent':'t','x-forwarded-for':ip},body:JSON.stringify({s:'v48',u:'/',n:'pageview'})}).then(r=>r.status);
+ const codes=[];for(let n=1;n<=20;n++)for(let k=0;k<3;k++)codes.push(await e48('2001:db8:7:'+n.toString(16)+'::'+(k+1))); // 20 different /64s, one /48, 3 events each
+ check('IPv6 /48: 20 /64 prefixes in one /48 share the larger limit (40 accepted, 20 limited)',[codes.filter(c=>c==204).length,codes.filter(c=>c==429).length],[40,20]);
+ check('a different /48 has its own bucket',await e48('2001:db8:8:1::1'),204);
+ p48.kill()}
+{const pe=await boot(8166,{...SEC,TRUST_PROXY:'1',PROXY_SECRET:GPX,RATE_PER_MIN:'5',SITE_RATE_PER_MIN:'1000000',MAX_EVENTS_PER_SITE_DAY:'10000000',IP_SHARE_PCT:'100'});
+ const ee=ip=>fetch('http://127.0.0.1:8166/e',{method:'POST',headers:{...PX,'user-agent':'t','x-forwarded-for':ip},body:JSON.stringify({s:'ev',u:'/',n:'pageview'})}).then(r=>r.status);
+ const first=[];for(let i=0;i<5;i++)first.push(await ee('7.7.7.7'));
+ for(let b=0;b<50;b++)await Promise.all(Array.from({length:500},(_,i)=>ee('10.'+(b>>8)+'.'+(b&255)+'.'+(i&255)+'.'.slice(0,0)).catch(()=>0)));
+ check('limiter eviction keeps the heavy sender: after 25,000 one-off addresses it is still limited',[first.every(c=>c==204),await ee('7.7.7.7')],[true,429]);
+ pe.kill()}
+{const dbl='/tmp/cp-test-lock-'+Date.now()+'.db';
+ const pk=await boot(8165,{...SEC,WRITE_FAIL_PAUSE_S:'1'},dbl);
+ const lk=new DatabaseSync(dbl);lk.exec('begin');lk.prepare('select count(*) from ev').get(); // an open reader blocks the commit of every write
+ const ev=i=>fetch('http://127.0.0.1:8165/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'lk',u:'/',n:'pageview',i:'v'+i})}).then(r=>r.status);
+ const rs=await Promise.all(Array.from({length:30},(_,i)=>ev(i)));
+ const hz=await (await fetch('http://127.0.0.1:8165/api/health',{headers:H})).json();
+ check('locked database: the failing write answers 500, later events are dropped fast (204), intake is paused',[rs.includes(500),rs.every(c=>c==500||c==204),hz.intake_paused],[true,true,true]);
+ check('while paused, new events are dropped',await ev(99),204);
+ lk.exec('rollback');lk.close();await sleep(1300);
+ await ev(100);await sleep(200);
+ const hz2=await (await fetch('http://127.0.0.1:8165/api/health',{headers:H})).json();
+ const st=await (await fetch('http://127.0.0.1:8165/api/stats?site=lk',{headers:H})).json();
+ check('pause lifts after WRITE_FAIL_PAUSE_S and storing resumes',[hz2.intake_paused,st.tot.pv],[false,1]);
+ pk.kill()}
+
+{const pr=await boot(8164,{...SEC,MAX_EVENTS_PER_SITE_DAY:'25',IP_SHARE_PCT:'100',RATE_PER_MIN:'100000',SITE_RATE_PER_MIN:'100000'});
+ const rr=await Promise.all(Array.from({length:200},(_,i)=>fetch('http://127.0.0.1:8164/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'cap',u:'/',n:'pageview',i:'v'+i})}).then(r=>r.status)));
+ await sleep(300);
+ const sr=await (await fetch('http://127.0.0.1:8164/api/stats?site=cap',{headers:H})).json();
+ check('daily cap holds exactly under 200 concurrent requests at the limit (25 stored, none over)',[sr.tot.pv,rr.every(c=>c==204)],[25,true]);
+ pr.kill()}
+
+{const pa=await boot(8163,{...SEC,ALLOW_BOTS:'1'});
+ const ep=(u,s='red')=>fetch('http://127.0.0.1:8163/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s,u,n:'pageview'})});
+ for(const u of ['/orders/123456789/receipt','/u/jane%40example.com/profile','/reset/9f86d081884c7d659a2feaa0c55ad015','/loan-calculator','/a/AbCdEfGhIjKlMnOpQrStUvWx1']) await ep(u);
+ await sleep(200);
+ const pr=(await (await fetch('http://127.0.0.1:8163/api/stats?site=red',{headers:H})).json()).pages.map(p=>p.path).sort();
+ check('path redaction: ids, emails and tokens become :id, ordinary paths are kept',pr,['/a/:id','/loan-calculator','/orders/:id/receipt','/reset/:id','/u/:id/profile']);
+ pa.kill()}
+{const pl=await boot(8162,{...SEC,PATH_ALLOW:'/loan,/mortgage'});
+ const el=u=>fetch('http://127.0.0.1:8162/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'al',u,n:'pageview'})});
+ for(const u of ['/loan-calculator','/mortgage/x','/secret/123','/loanshark']) await el(u);
+ await sleep(200);
+ const pr=(await (await fetch('http://127.0.0.1:8162/api/stats?site=al',{headers:H})).json()).pages.map(p=>p.path).sort();
+ check('PATH_ALLOW keeps only listed prefixes, everything else becomes /(other)',pr,['/(other)','/loan-calculator','/mortgage/x']);
+ pl.kill()}
 
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);

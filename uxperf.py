@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # CalcPulse UX + performance harness. Synthetic data only; headless Chrome via CDP.
-# Usage: python3 cp_uxperf.py [seed|ux|perf|all]
+# Usage (from the repo root): python3 uxperf.py [seed|ux|perf|all]
 import json, os, random, sqlite3, subprocess, sys, time, urllib.request
 
 DB = '/tmp/uxperf-cp.db'
@@ -79,9 +79,9 @@ def cmd_seed():
 
 def start_server():
     env = dict(os.environ, TOKEN=TOK, SECRET=SEC, PORT=str(PORT), DB=DB, STATS_CACHE_SECONDS='0')
-    p = subprocess.Popen(['node', '--no-warnings', os.path.expanduser('~/review/calcpulse/server.mjs')],
+    p = subprocess.Popen(['node', '--no-warnings', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'server.mjs')],
                          env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         cwd=os.path.expanduser('~/review/calcpulse'))
+                         cwd=os.path.dirname(os.path.abspath(__file__)))
     time.sleep(1.2)
     return p
 

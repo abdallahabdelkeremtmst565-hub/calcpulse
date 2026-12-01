@@ -69,7 +69,7 @@ const MAX_DB_MB = Number(process.env.MAX_DB_MB || 512);              // intake p
 const SITE_RATE = Number(process.env.SITE_RATE_PER_MIN || 6000);      // events per site per minute, all clients together
 const STATS_TTL = Number(process.env.STATS_CACHE_SECONDS ?? 30) * 1000; // 0 disables the stats cache
 let floodAt = 0; // last time a flood defence tripped (dropped, per-site limit, per-address share)
-const C = { pathsCompacted: 0, refsCapped: 0, pathsCapped: 0, refsCompacted: 0, vacuums: 0, ipCapped: 0, limited: 0, siteLimited: 0, rejectedSites: 0, rejectedOrigins: 0, dropped: 0, slowStats: 0, maxStatsMs: 0 };
+const C = { pathsCompacted: 0, refsCapped: 0, pathsCapped: 0, refsCompacted: 0, vacuums: 0, ipCapped: 0, limited: 0, siteLimited: 0, rejectedSites: 0, rejectedOrigins: 0, dropped: 0, slowStats: 0, maxStatsMs: 0, failFast: 0};
 // Intake accepts up to 10x MAX_REFS_PER_DAY distinct hosts per day (a soft ceiling that
 // bounds growth); the hourly compaction (compactRefs) then keeps only the top
 // MAX_REFS_PER_DAY by traffic, established hosts first, and folds the rest into
@@ -102,14 +102,27 @@ const refKey = (site, ref) => {
 // One client address may use at most IP_SHARE_PCT percent of a site's daily event cap.
 const IP_SHARE = Number(process.env.IP_SHARE_PCT || 5) / 100;
 let ipDay = '', ipCounts = new Map();
+// Full counter tables forget the quietest of the 32 oldest keys, not simply the oldest:
+// a heavy sender keeps its count while one-off addresses are the ones that make room.
+const evictLow = m => {
+  let lowK, lowN = Infinity, i = 0;
+  for (const [k, n] of m) { if (n < lowN) { lowK = k; lowN = n; } if (++i >= 32) break; }
+  m.delete(lowK);
+};
+// An IPv6 /64 key ('a:b:c:d::/64') also counts toward its /48 ('a:b:c::/48'), which gets a larger limit.
+const key48 = ip => ip.endsWith('::/64') ? ip.split(':').slice(0, 3).join(':') + '::/48' : null;
+const SHARE48 = Math.min(1, IP_SHARE * 4);
 const ipOver = (site, ip) => {
   const day = new Date().toISOString().slice(0, 10);
   if (day != ipDay) { ipDay = day; ipCounts = new Map(); }
-  const k = site + '|' + ip;
-  if (!ipCounts.has(k) && ipCounts.size >= 50000) ipCounts.delete(ipCounts.keys().next().value);
-  const n = (ipCounts.get(k) || 0) + 1;
-  ipCounts.set(k, n);
-  return n > Math.max(20, capFor(site) * IP_SHARE);
+  const hit = (k, share) => {
+    if (!ipCounts.has(k) && ipCounts.size >= 50000) evictLow(ipCounts);
+    const n = (ipCounts.get(k) || 0) + 1;
+    ipCounts.set(k, n);
+    return n > Math.max(20, capFor(site) * share);
+  };
+  const a = hit(site + '|' + ip, IP_SHARE), k48 = key48(ip);
+  return (k48 ? hit(site + '|' + k48, SHARE48) : false) || a;
 };
 // Optional allowlists.
 const SITES = process.env.SITES ? new Set(process.env.SITES.split(',')) : null;           // site ids to accept
@@ -194,28 +207,53 @@ const compactRefs = () => {
 };
 // The file does not shrink when rows are deleted. When it is over the size cap after
 // the age and row purges, VACUUM it so the pause lifts without a manual step.
-let lastVacuum = 0;
+let lastVacuum = 0, vacBusy = false;
 const require_dir = f => f.includes('/') ? f.slice(0, f.lastIndexOf('/')) || '/' : '.';
-const vacuumIfFull = () => {
+const freeDisk = f => { const x = fs.statfsSync(require_dir(f)); return x.bavail * x.bsize; };
+// One-time conversion at start-up, before any traffic: a database made before v0.14 has
+// auto_vacuum off and needs one full VACUUM to switch on incremental mode. New files start in it.
+const dbFile = process.env.DB || 'calcpulse.db';
+try {
+  if (db.prepare('pragma auto_vacuum').get().auto_vacuum === 0 && process.env.AUTO_VACUUM_CONVERT !== '0') {
+    if (db.prepare('select count(*) n from ev').get().n === 0) { db.exec('pragma auto_vacuum = 2; vacuum'); }
+    else if (freeDisk(dbFile) >= fs.statSync(dbFile).size * 1.2) {
+      const t0 = Date.now(); db.exec('pragma auto_vacuum = 2; vacuum');
+      console.error('Converted the database to incremental vacuum in ' + (Date.now() - t0) + ' ms (one time).');
+    } else console.error('Incremental vacuum conversion skipped: not enough free disk. Full VACUUM stays rate-limited.');
+  }
+} catch (e) { console.error('Incremental vacuum conversion failed:', e.message); }
+// When the file is over the size cap after the purges, give the free pages back in small
+// chunks (1000 pages each, the loop yields between chunks so requests are served meanwhile).
+// A database that could not be converted falls back to a full VACUUM, at most once per
+// VACUUM_MIN_HOURS and only with enough free disk.
+const vacuumIfFull = async (sync) => {
   checkDbSize();
-  if (!dbFull) return;
-  // At most once per VACUUM_MIN_HOURS (default 12), and only with enough free disk:
-  // VACUUM rewrites the file, so it needs about its size in free space.
-  const minGap = Number(process.env.VACUUM_MIN_HOURS ?? 12) * 36e5;
-  if (Date.now() - lastVacuum < minGap) return;
+  if (!dbFull || vacBusy) return;
+  vacBusy = true;
   try {
-    const f = process.env.DB || 'calcpulse.db';
-    const need = fs.statSync(f).size * 1.2, fsx = fs.statfsSync(require_dir(f));
-    if (fsx.bavail * fsx.bsize < need) { console.error('VACUUM skipped: not enough free disk (' + Math.round(need / 1048576) + ' MB needed).'); return; }
-    const t0 = Date.now();
-    db.exec('VACUUM'); C.vacuums++; lastVacuum = Date.now();
-    console.error('VACUUM took ' + (Date.now() - t0) + ' ms');
-  } catch (e) { console.error('VACUUM failed:', e.message); }
+    if (db.prepare('pragma auto_vacuum').get().auto_vacuum === 2) {
+      const t0 = Date.now(); let chunks = 0;
+      while (dbFull && db.prepare('pragma freelist_count').get().freelist_count > 0) {
+        db.exec('pragma incremental_vacuum(1000)'); chunks++; checkDbSize();
+        if (!sync) await new Promise(r => setImmediate(r));
+      }
+      C.vacuums++; console.error('Incremental vacuum: ' + chunks + ' chunks, ' + (Date.now() - t0) + ' ms');
+    } else {
+      const minGap = Number(process.env.VACUUM_MIN_HOURS ?? 12) * 36e5;
+      if (Date.now() - lastVacuum < minGap) return;
+      const need = fs.statSync(dbFile).size * 1.2;
+      if (freeDisk(dbFile) < need) { console.error('VACUUM skipped: not enough free disk (' + Math.round(need / 1048576) + ' MB needed).'); return; }
+      const t0 = Date.now();
+      db.exec('VACUUM'); C.vacuums++; lastVacuum = Date.now();
+      console.error('VACUUM took ' + (Date.now() - t0) + ' ms');
+    }
+  } catch (e) { console.error('vacuum failed:', e.message); }
+  finally { vacBusy = false; }
   checkDbSize();
 };
 let logged = {};
-const maintain = () => {
-  purgeOld(); evictOldest(); compactRefs(); compactPaths(); eraseOldIds(); vacuumIfFull();
+const maintain = first => {
+  purgeOld(); evictOldest(); compactRefs(); compactPaths(); eraseOldIds(); vacuumIfFull(first);
   const delta = {};
   for (const k of Object.keys(C)) if (C[k] != (logged[k] || 0) && k != 'maxStatsMs') delta[k] = C[k] - (logged[k] || 0);
   if (Object.keys(delta).length) console.error('since last run: ' + JSON.stringify(delta));
@@ -253,6 +291,22 @@ const dayCount = site => {
   return dayCounts.get(k);
 };
 const bumpDay = site => dayCounts.set(site + '|' + today(), dayCount(site) + 1);
+// Slots are reserved when an event is queued, not when it is stored: events that arrive
+// together, before the batch is written, count against the daily cap right away.
+const pending = new Map();
+const reserved = site => dayCount(site) + (pending.get(site) || 0);
+const release = site => pending.set(site, Math.max(0, (pending.get(site) || 1) - 1));
+// Paths can carry personal data (an email in a URL, an order or user id, a reset token).
+// Segments that look like that are stored as ':id' (set PATH_REDACT=0 to keep paths as sent).
+// PATH_ALLOW=/loan,/mortgage keeps only paths starting with one of those prefixes (the rest become '/(other)').
+const PATH_REDACT = process.env.PATH_REDACT !== '0';
+const PATH_ALLOW = process.env.PATH_ALLOW ? process.env.PATH_ALLOW.split(',').map(x => x.trim()).filter(Boolean) : null;
+const idSeg = x => /%40|%2540/i.test(x) || /^\d{6,}$/.test(x) || /^[0-9a-f]{16,}$/i.test(x) || (/^[\w-]{24,}$/.test(x) && /\d/.test(x));
+const redactPath = p => {
+  if (p === '/(other)') return p;
+  if (PATH_ALLOW && !PATH_ALLOW.some(a => p === a || p.startsWith(a.endsWith('/') ? a : a + '/') || p.startsWith(a + '-'))) return '/(other)';
+  return PATH_REDACT ? p.split('/').map(x => idSeg(x) ? ':id' : x).join('/') : p;
+};
 const sitePaths = new Map(); // 'site|day' -> Set of paths seen today (the cap expires every UTC day)
 const pathKey = (site, path) => {
   const day = today(), k = site + '|' + day;
@@ -267,16 +321,16 @@ const pathKey = (site, path) => {
   set.add(path);
   return path;
 };
-let dbFull = false;
+let dbFull = false, failUntil = 0;
 const checkDbSize = () => {
   try {
     const f = process.env.DB || 'calcpulse.db';
     const mb = fs.statSync(f).size / 1048576;
-    const was = dbFull; dbFull = mb > MAX_DB_MB;
+    const was = dbFull; dbFull = mb > MAX_DB_MB || Date.now() < failUntil;
     if (dbFull && !was) console.error('Database is ' + Math.round(mb) + ' MB, over MAX_DB_MB=' + MAX_DB_MB + ': intake paused until it shrinks (lower RETENTION_DAYS, VACUUM, or raise the cap).');
   } catch {}
 };
-maintain();
+maintain(true);
 setInterval(maintain, Number(process.env.MAINTAIN_SECONDS || 3600) * 1000).unref(); // hourly
 let knownSites = null; // loaded lazily; kept in memory afterwards
 const siteAllowed = site => {
@@ -292,12 +346,12 @@ setInterval(() => { hits = new Map(); siteHits = new Map(); }, 6e4).unref(); // 
 // Over 20,000 addresses in a window: forget the oldest one instead of wiping every
 // counter (a wipe would let an attacker reset everyone's limit by flooding addresses).
 const bump = (m, key, max) => {
-  if (!m.has(key) && m.size >= 20000) m.delete(m.keys().next().value);
+  if (!m.has(key) && m.size >= 20000) evictLow(m);
   const n = (m.get(key) || 0) + 1;
   m.set(key, n);
   return n > max;
 };
-const limited = ip => bump(hits, ip, RATE);
+const limited = ip => { const a = bump(hits, ip, RATE), k48 = key48(ip); return (k48 ? bump(hits, k48, RATE * 8) : false) || a; };
 const siteLimited = site => bump(siteHits, site, SITE_RATE);
 
 // ---- input cleaning --------------------------------------------------------------
@@ -366,13 +420,23 @@ const flush = () => {
     db.exec('commit');
     ok = true;
   } catch (e) { try { db.exec('rollback'); } catch {} }
-  if (ok) { for (const [row, r] of batch) { bumpDay(row[1]); done(r, true); } return; }
+  if (ok) { for (const [row, r] of batch) { release(row[1]); bumpDay(row[1]); done(r, true); } return; }
+  const FATAL = /FULL|BUSY|LOCKED|READONLY|IOERR|DISK|CANTOPEN/i;
+  let failFast = false;
   for (const [row, r] of batch) { // the batch failed: find out which rows really fail
+    release(row[1]);
+    if (failFast) { C.failFast++; done(r, false); continue; }
     try { INS.run(...row); bumpDay(row[1]); done(r, true); }
-    catch (e) { console.error('db write failed:', e.code || e.message); done(r, false); }
+    catch (e) {
+      console.error('db write failed:', e.code || e.message);
+      // Disk full or locked: every other row would fail the same way. Answer the rest at once
+      // and pause intake (like the size cap) for WRITE_FAIL_PAUSE_S seconds.
+      if (FATAL.test(String(e.code || '') + ' ' + String(e.message || ''))) { failFast = true; dbFull = true; failUntil = Date.now() + Number(process.env.WRITE_FAIL_PAUSE_S || 60) * 1000; console.error('Disk or lock error: intake paused for a minute.'); setTimeout(checkDbSize, Number(process.env.WRITE_FAIL_PAUSE_S || 60) * 1000 + 50).unref(); }
+      done(r, false);
+    }
   }
 };
-const enqueue = (row, r) => { queue.push([row, r]); if (!flushing) { flushing = true; setImmediate(flush); } };
+const enqueue = (row, r) => { pending.set(row[1], (pending.get(row[1]) || 0) + 1); queue.push([row, r]); if (!flushing) { flushing = true; setImmediate(flush); } };
 function handleEvent(q, r) {
   const ip = clientIp(q);
   if (limited(ip)) { C.limited++; r.writeHead(429, { 'retry-after': '60' }); return r.end(); }
@@ -405,8 +469,8 @@ function handleEvent(q, r) {
       if (!siteAllowed(site)) { C.rejectedSites++; throw 0; }
       if (siteLimited(site)) { C.siteLimited++; floodAt = Date.now(); limitedSite = true; throw 0; }
       let path = /^\/[\w\-./%~]{0,119}$/.test(String(j.u)) ? String(j.u) : '/(other)';
-      path = pathKey(site, path);
-      if (dbFull || dayCount(site) >= capFor(site)) { C.dropped++; floodAt = Date.now(); throw 0; }
+      path = pathKey(site, redactPath(path));
+      if (dbFull || reserved(site) >= capFor(site)) { C.dropped++; floodAt = Date.now(); throw 0; }
       if (ipOver(site, ip)) { C.ipCapped++; floodAt = Date.now(); throw 0; }
       const vid = crypto.createHash('sha256').update(salt() + ip + (q.headers['user-agent'] || '')).digest('hex').slice(0, 12);
       const vis = /^[a-z0-9]{8,32}$/.test(String(j.i || ''))
@@ -643,7 +707,7 @@ http.createServer((q, r) => {
   if (u.pathname == '/api/health') {
     let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return r.end(JSON.stringify({ ok: true, version: '0.13', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
+    return r.end(JSON.stringify({ ok: true, version: '0.14', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
   }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);
