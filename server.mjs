@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 
 // ---- genkey: the supported way to create secrets -----------------------------
 // People invent predictable secrets; a generator does not. `npm run genkey`.
@@ -687,8 +688,14 @@ function handleExport(q, r, u) {
 
 // ---- static files: read once, served gzipped when the client accepts it ---------
 const STATIC = {};
+// Static files are looked up next to server.mjs, never in the current directory, so the
+// server works when started from anywhere. A missing file stops start-up with a clear message.
+const ROOT = fileURLToPath(new URL('.', import.meta.url));
+for (const f of ['tracker.js', 'dash.html', 'dash.js', 'dash.css']) {
+  if (!fs.existsSync(ROOT + f)) { console.error('Cannot start: ' + f + ' is missing from ' + ROOT + ' (server.mjs must stay in the same folder as tracker.js, dash.html, dash.js and dash.css).'); process.exit(1); }
+}
 const sendStatic = (q, r, name, type, extra = {}) => {
-  const f = STATIC[name] ??= { raw: fs.readFileSync(name), z: null };
+  const f = STATIC[name] ??= { raw: fs.readFileSync(ROOT + name), z: null };
   const h = { 'content-type': type, vary: 'accept-encoding', ...extra };
   if ((q.headers['accept-encoding'] || '').includes('gzip')) {
     f.z ??= zlib.gzipSync(f.raw);
@@ -711,7 +718,7 @@ http.createServer((q, r) => {
   if (u.pathname == '/api/health') {
     let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return r.end(JSON.stringify({ ok: true, version: '0.15', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
+    return r.end(JSON.stringify({ ok: true, version: '0.15.1', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
   }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);
@@ -719,7 +726,7 @@ http.createServer((q, r) => {
     return sendStatic(q, r, u.pathname.slice(1), u.pathname.endsWith('js') ? 'text/javascript' : 'text/css', SEC_HEADERS);
   if (u.pathname == '/') {
     r.writeHead(200, { 'content-type': 'text/html', ...SEC_HEADERS });
-    return r.end(fs.readFileSync('dash.html'));
+    return r.end(fs.readFileSync(ROOT + 'dash.html'));
   }
   r.writeHead(404);
   r.end();

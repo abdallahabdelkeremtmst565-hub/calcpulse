@@ -1,5 +1,5 @@
 // Tests: funnel, input ranges, auth, escaping, size limit, rate limit, secrets, retention, tracker exit logic. Run: npm test
-import {spawn} from 'node:child_process';import fs from 'node:fs';import vm from 'node:vm';import {DatabaseSync} from 'node:sqlite';
+import {spawn,spawnSync} from 'node:child_process';import fs from 'node:fs';import vm from 'node:vm';import {DatabaseSync} from 'node:sqlite';
 const R=[];const check=(n,a,b)=>R.push([n,a,b]);const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 import crypto from 'node:crypto';
 // Fresh random credentials every run: no secret literals live in the repo.
@@ -526,8 +526,18 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  check('maintenance under an external write lock: the process stays up',alive,200);
  lk.exec('rollback');lk.close();await sleep(1500);
  const hz=await (await fetch('http://127.0.0.1:8159/api/health',{headers:H})).json();
- check('the skipped cycles are counted and later cycles succeed again',[hz.counters.maintainFailed>=1,hz.version],[true,'0.15']);
+ check('the skipped cycles are counted and later cycles succeed again',[hz.counters.maintainFailed>=1,hz.version.startsWith('0.15')],[true,true]);
  pm.kill()}
+
+{const cwd='/tmp/cp-cwd-'+Date.now();fs.mkdirSync(cwd);
+ const pc=spawn('node',['--no-warnings',process.cwd()+'/server.mjs'],{cwd,env:{...process.env,PORT:'8158',DB:cwd+'/x.db',...SEC},stdio:['ignore','ignore','ignore']});await sleep(1200);
+ const d=await fetch('http://127.0.0.1:8158/',{headers:H}).then(async r=>[r.status,(await r.text()).includes('<title')]).catch(()=>[0,false]);
+ const dj=await fetch('http://127.0.0.1:8158/dash.js').then(r=>r.status).catch(()=>0),tj=await fetch('http://127.0.0.1:8158/t.js').then(r=>r.status).catch(()=>0);
+ check('started from another working directory: dashboard, dash.js and tracker are served',[d,dj,tj],[[200,true],200,200]);
+ pc.kill()}
+{const base='/tmp/cp-miss-'+Date.now();fs.mkdirSync(base);fs.copyFileSync('server.mjs',base+'/server.mjs');fs.copyFileSync('tracker.js',base+'/tracker.js');
+ const pm=spawnSync('node',['--no-warnings',base+'/server.mjs'],{env:{...process.env,PORT:'8157',DB:base+'/x.db',...SEC},encoding:'utf8',timeout:8000});
+ check('missing static files: start-up fails at once with a clear message',[pm.status,/dash\.html is missing/.test(pm.stderr)],[1,true]);}
 
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);
