@@ -3,7 +3,7 @@ import {spawn,spawnSync} from 'node:child_process';import fs from 'node:fs';impo
 const R=[];const check=(n,a,b)=>R.push([n,a,b]);const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 import crypto from 'node:crypto';
 // Fresh random credentials every run: no secret literals live in the repo.
-const SEC={TOKEN:crypto.randomBytes(24).toString('hex'),SECRET:crypto.randomBytes(24).toString('hex')};
+const SEC={TOKEN:crypto.randomBytes(24).toString('hex'),SECRET:crypto.randomBytes(24).toString('hex'),MAX_EVENTS_PER_VISITOR_DAY:'0'};
 const boot=async(port,env,db)=>{const p=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:String(port),STATS_CACHE_SECONDS:'0',DB:db||'/tmp/cp-test-'+port+'-'+Date.now()+'.db',...env},stdio:['ignore','ignore','ignore']});await sleep(1200);return p};
 const GPX=crypto.randomBytes(16).toString('hex'),PX={'x-proxy-secret':GPX};
 const H={authorization:'Bearer '+SEC.TOKEN};
@@ -259,7 +259,7 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  await sleep(300);
  const gold=await (await fetch(G+'/api/stats?site=gold',{headers:H})).json();pgold.kill();
  gold.series=gold.series.map(({d,...rest})=>rest); // dates depend on the day the test runs
- const expected={tot:{pv:7,visitors:7,uniq:7},signals:{resultsWithoutStart:0,heavyVisitors:0,heavyThreshold:100,refused:{dailyCap:0,perAddressShare:0,rateLimited:0,siteRateLimited:0,unknownSites:0,rejectedOrigins:0,writeFailures:0}},series:[{pv:7,calcs:3}],
+ const expected={intake:'unverified-browser-events',tot:{pv:7,visitors:7,uniq:7},signals:{resultsWithoutStart:0,heavyVisitors:0,heavyThreshold:100,refused:{visitorCap:0,dailyCap:0,perAddressShare:0,rateLimited:0,siteRateLimited:0,unknownSites:0,rejectedOrigins:0,writeFailures:0}},series:[{pv:7,calcs:3}],
   pages:[{path:'/calc',n:6,v:6,w:6,start:4,calcs:3,clicks:1,use:50,calc:true,rev:0.5,rpk:83.33},{path:'/other',n:1,v:1,w:1,start:0,calcs:0,clicks:0,use:0,calc:false,rev:0,rpk:0}],
   src:[{ref:'(direct)',n:1,calcs:0,use:0,clicks:1},{ref:'bing.com',n:3,calcs:0,use:0,clicks:0},{ref:'google.com',n:3,calcs:3,use:100,clicks:0}],
   dev:[{dev:'desktop',n:4,w:4,c:2},{dev:'mobile',n:3,w:3,c:1}],
@@ -639,5 +639,23 @@ check('dashboard script compiles (dash.js, tracker.js)',(()=>{try{new vm.Script(
  const rq=await fetch('http://127.0.0.1:8147/api/stats?site=hq',{headers:H});const jq=await rq.json().catch(()=>({}));
  check('non-numeric SUSPECT_EVENTS_PER_VISITOR (even SQL text) falls back to 100: stats still answer, no injection',[rq.status,jq.signals&&jq.signals.heavyThreshold,jq.tot&&jq.tot.pv],[200,100,1]);
  pq.kill()}
+// ---- v0.17: forged-event impact (per-visitor cap), secure_delete on erased ids
+{const pv=await boot(8146,{...SEC,EVENT_STATUS_HEADER:'1',MAX_EVENTS_PER_VISITOR_DAY:'5',IP_SHARE_PCT:'100',RATE_PER_MIN:'1000'});
+ const hv=[];for(let i=0;i<7;i++)hv.push(await fetch('http://127.0.0.1:8146/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'vc',u:'/',n:'pageview',i:'v'+i+'abcdefgh'})}).then(r=>r.headers.get('x-calcpulse-event')));
+ const other=await fetch('http://127.0.0.1:8146/e',{method:'POST',headers:{'user-agent':'other-browser'},body:JSON.stringify({s:'vc',u:'/',n:'pageview'})}).then(r=>r.headers.get('x-calcpulse-event'));
+ await sleep(200);
+ const sv=await (await fetch('http://127.0.0.1:8146/api/stats?site=vc',{headers:H})).json();
+ check('per-visitor daily cap: 5 stored, 2 dropped (visitor-cap), another visitor unaffected, intake labelled unverified',[hv,other,sv.tot.pv,sv.signals.refused.visitorCap,sv.intake],[['stored','stored','stored','stored','stored','dropped; reason=visitor-cap','dropped; reason=visitor-cap'],'stored',6,2,'unverified-browser-events']);
+ pv.kill()}
+for(const sd of ['1','0']){
+ const dbs='/tmp/cp-test-sd'+sd+'-'+Date.now()+'.db';
+ {const d=new DatabaseSync(dbs);d.exec('create table ev(id integer primary key,ts integer,site text,path text,name text,ref text,dev text,vid text,props text,vis text)');
+  const ins=d.prepare('insert into ev(ts,site,path,name,ref,dev,vid,props,vis) values(?,?,?,?,?,?,?,?,?)');
+  for(let i=0;i<40;i++)ins.run(Date.now()-5*864e5-i,'sd','/p','pageview','x','desktop','SECRETVID'+String(i).padStart(3,'0'),null,'SECRETVIS'+i);d.close()}
+ const ps=await boot(8145,{...SEC,VID_RETENTION_DAYS:'1',SECURE_DELETE:sd},dbs);await sleep(500);ps.kill();await sleep(200);
+ const left=fs.readFileSync(dbs).includes('SECRETVID');
+ check(sd=='1'?'secure_delete (default): erased visitor ids are zeroed in the database file':'control, SECURE_DELETE=0: the old ids are still readable in free space (shows the test can see them)',left,sd=='1'?false:true);
+}
+
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);

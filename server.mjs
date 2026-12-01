@@ -70,7 +70,7 @@ const MAX_DB_MB = Number(process.env.MAX_DB_MB || 512);              // intake p
 const SITE_RATE = Number(process.env.SITE_RATE_PER_MIN || 6000);      // events per site per minute, all clients together
 const STATS_TTL = Number(process.env.STATS_CACHE_SECONDS ?? 30) * 1000; // 0 disables the stats cache
 let floodAt = 0; // last time a flood defence tripped (dropped, per-site limit, per-address share)
-const C = { bots: 0, invalid: 0, pathsCompacted: 0, refsCapped: 0, pathsCapped: 0, refsCompacted: 0, vacuums: 0, ipCapped: 0, limited: 0, siteLimited: 0, rejectedSites: 0, rejectedOrigins: 0, dropped: 0, slowStats: 0, maxStatsMs: 0, failFast: 0};
+const C = { visitorCapped: 0, bots: 0, invalid: 0, pathsCompacted: 0, refsCapped: 0, pathsCapped: 0, refsCompacted: 0, vacuums: 0, ipCapped: 0, limited: 0, siteLimited: 0, rejectedSites: 0, rejectedOrigins: 0, dropped: 0, slowStats: 0, maxStatsMs: 0, failFast: 0};
 // Intake accepts up to 10x MAX_REFS_PER_DAY distinct hosts per day (a soft ceiling that
 // bounds growth); the hourly compaction (compactRefs) then keeps only the top
 // MAX_REFS_PER_DAY by traffic, established hosts first, and folds the rest into
@@ -162,10 +162,27 @@ const numEnv = (name, dflt) => {
   console.error('Warning: ' + name + '="' + v + '" is not a number >= 0; using ' + dflt + '.');
   return dflt;
 };
+// One visitor-day (the daily pseudonym) may store at most MAX_EVENTS_PER_VISITOR_DAY events per site
+// (default 200, 0 = off). Events are unverified browser input, so this limits what one forger,
+// or one broken page in a loop, can add to the figures.
+const VISITOR_CAP = Math.floor(numEnv('MAX_EVENTS_PER_VISITOR_DAY', 200));
+let vDay = '', vCounts = new Map();
+const visitorOver = (site, vid) => {
+  if (!VISITOR_CAP) return false;
+  const day = new Date().toISOString().slice(0, 10);
+  if (day != vDay) { vDay = day; vCounts = new Map(); }
+  const k = site + '|' + vid;
+  if (!vCounts.has(k) && vCounts.size >= 100000) evictLow(vCounts);
+  const n = (vCounts.get(k) || 0) + 1;
+  vCounts.set(k, n);
+  return n > VISITOR_CAP;
+};
 // At start-up nothing is being served yet, so the database may be waited for (BOOT_LOCK_WAIT_S,
 // default 10 s) while another process holds it; after that the server stops with a clear message.
 try {
 db.exec('pragma busy_timeout = ' + Math.round(numEnv('BOOT_LOCK_WAIT_S', 10) * 1000));
+// Deleted and replaced values are overwritten with zeros inside the file (SECURE_DELETE=0 turns this off), so erased visitor ids do not linger in free space.
+if (process.env.SECURE_DELETE !== '0') db.exec('pragma secure_delete = on');
 db.exec(`create table if not exists ev(
   id integer primary key, ts integer, site text, path text, name text,
   ref text, dev text, vid text, props text);
@@ -178,7 +195,7 @@ try { db.exec('alter table ev add column vis text') } catch (e) { if (/locked|bu
   console.error('Cannot start: the database ' + (process.env.DB || 'calcpulse.db') + ' could not be opened for writing (' + (e.message || e) + '). Another process (a backup, a shell, a second CalcPulse) may be holding it; stop that and start again.');
   process.exit(1);
 }
-db.exec('pragma busy_timeout = ' + Math.round(numEnv('BUSY_TIMEOUT_MS', 100))); // short wait for transient locks while serving; the event loop is blocked meanwhile, so keep it small
+db.exec('pragma busy_timeout = ' + Math.round(numEnv('BUSY_TIMEOUT_MS', 50))); // short wait (default 50 ms) for transient locks while serving; the event loop is blocked meanwhile, so keep it small
 
 const purgeOld = () => db.prepare('delete from ev where ts < ?').run(Date.now() - RETENTION_DAYS * 864e5);
 // Identifier erasure: replace the daily visitor hash and visit hash of old events
@@ -271,6 +288,7 @@ const vacuumIfFull = async (sync) => {
   finally { vacBusy = false; }
   checkDbSize();
 };
+if (!process.env.PATH_ALLOW) console.error('Notice: PATH_ALLOW is not set, so paths are stored after pattern-based redaction only. For production, list the page prefixes you want kept (PATH_ALLOW=/loan,/mortgage).');
 let logged = {};
 let maintainFailed = 0;
 const maintain = first => {
@@ -518,6 +536,7 @@ function handleEvent(q, r) {
       if (dbFull || reserved(site) >= capFor(site)) { C.dropped++; floodAt = Date.now(); why = dbFull ? 'intake-paused' : 'daily-cap'; throw 0; }
       if (ipOver(site, ip)) { C.ipCapped++; floodAt = Date.now(); why = 'address-share'; throw 0; }
       const vid = crypto.createHash('sha256').update(salt() + ip + (q.headers['user-agent'] || '')).digest('hex').slice(0, 12);
+      if (visitorOver(site, vid)) { C.visitorCapped++; why = 'visitor-cap'; throw 0; }
       const vis = /^[a-z0-9]{8,32}$/.test(String(j.i || ''))
         ? crypto.createHash('sha256').update(salt() + vid + j.i).digest('hex').slice(0, 10) : '';
       let ref = '';
@@ -694,9 +713,9 @@ function handleStats(q, r, u) {
     resultsWithoutStart: g("select coalesce(sum(r), 0) n from (select sum(name='calc_result') r, sum(name='calc_start') st from ev where site=? and " + LIVE + " group by vid, path having st = 0 and r > 0)")[0].n,
     heavyVisitors: g("select count(*) n from (select vid from ev where site=? and " + LIVE + " group by vid having count(*) > " + heavy + ")")[0].n,
     heavyThreshold: heavy,
-    refused: { dailyCap: C.dropped, perAddressShare: C.ipCapped, rateLimited: C.limited, siteRateLimited: C.siteLimited, unknownSites: C.rejectedSites, rejectedOrigins: C.rejectedOrigins, writeFailures: C.failFast },
+    refused: { visitorCap: C.visitorCapped, dailyCap: C.dropped, perAddressShare: C.ipCapped, rateLimited: C.limited, siteRateLimited: C.siteLimited, unknownSites: C.rejectedSites, rejectedOrigins: C.rejectedOrigins, writeFailures: C.failFast },
   };
-  const body = JSON.stringify({ tot, signals, series, pages, src, dev, buckets, fields, f, ins, cpc: CPC, idwin: VID_RETENTION_DAYS, partial, flood: Date.now() - floodAt < 36e5 });
+  const body = JSON.stringify({ intake: 'unverified-browser-events', tot, signals, series, pages, src, dev, buckets, fields, f, ins, cpc: CPC, idwin: VID_RETENTION_DAYS, partial, flood: Date.now() - floodAt < 36e5 });
   const ms = Date.now() - t0;
   C.maxStatsMs = Math.max(C.maxStatsMs, ms);
   if (ms > 1000) { C.slowStats++; console.error('slow /api/stats for site ' + s + ': ' + ms + ' ms'); }
@@ -804,7 +823,7 @@ http.createServer((q, r) => {
   if (u.pathname == '/api/health') {
     let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return r.end(JSON.stringify({ ok: true, version: '0.16.4', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
+    return r.end(JSON.stringify({ ok: true, version: '0.17.0', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
   }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);
