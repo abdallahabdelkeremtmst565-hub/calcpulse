@@ -9,9 +9,11 @@
 #   page D: window.umami made non-configurable before CalcPulse loads, so the
 #           defineProperty-refused fallback path is what bridges it
 # Every page must deliver pageview, calc_start and calc_result to CalcPulse.
-# Pages B, C and D must also deliver the tracked event to Umami; on page A the
-# bridge itself answers umami.track, faithful to Umami v2 keeping an existing
-# window.umami. Exits 1 with a report when any event is missing. Runs in CI
+# Pages B, C and D must deliver the tracked event to Umami exactly once. Page A
+# is the documented limitation: the real Umami v2 keeps an existing window.umami,
+# so with CalcPulse first, umami.track reaches CalcPulse but NOT Umami's collector
+# (asserted here as exactly 0 so a change in that behavior is noticed). Load
+# Umami first if you need both. Exits 1 with a report when any event is missing. Runs in CI
 # (ubuntu-latest ships google-chrome, node, python3, openssl). Usage: sh bridge_test.sh
 set -e
 D=$(mktemp -d)
@@ -71,16 +73,16 @@ let bad=0;
 for (const site of ['bridge-a','bridge-b','bridge-c','bridge-d']) {
   const names=db.prepare('select name,count(*) n from ev where site=? group by name').all(site);
   const have=Object.fromEntries(names.map(x=>[x.name,x.n]));
-  const missing=['pageview','calc_start','calc_result'].filter(n=>!have[n]);
-  console.log(site,'-> calcpulse',JSON.stringify(have),missing.length?'MISSING: '+missing:'ok');
+  const missing=['pageview','calc_start','calc_result'].filter(n=>have[n]!==1);
+  console.log(site,'-> calcpulse',JSON.stringify(have),missing.length?'NOT EXACTLY ONE of: '+missing:'ok (exactly one each)');
   if (missing.length) bad=1;
 }
 const um=fs.existsSync(process.env.ULOG)?fs.readFileSync(process.env.ULOG,'utf8').trim().split('\n').filter(Boolean):[];
 console.log('umami collector got:',JSON.stringify(um));
-for (const site of ['bridge-b','bridge-c','bridge-d']) {
+for (const [site,want] of [['bridge-a',0],['bridge-b',1],['bridge-c',1],['bridge-d',1]]) {
   const n=um.filter(l=>l==site+' calculator-result').length;
-  console.log(site,'-> umami',n==1?'ok':'MISSING ('+n+' deliveries)');
-  if (n!=1) bad=1;
+  console.log(site,'-> umami',n==want?'ok ('+n+' delivery, as documented)':'WRONG: '+n+' deliveries, want '+want);
+  if (n!=want) bad=1;
 }
 process.exit(bad);"
-echo 'bridge browser test: all four orders delivered to calcpulse; B, C, D also to umami'
+echo 'bridge browser test: exact delivery counts hold on all four pages'

@@ -253,15 +253,61 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  const gold=await (await fetch(G+'/api/stats?site=gold',{headers:H})).json();pgold.kill();
  gold.series=gold.series.map(({d,...rest})=>rest); // dates depend on the day the test runs
  const expected={tot:{pv:7,visitors:7},series:[{pv:7,calcs:3}],
-  pages:[{path:'/calc',n:6,v:6,start:4,calcs:3,clicks:1,use:50,calc:true,rev:0.5,rpk:83.33},{path:'/other',n:1,v:1,start:0,calcs:0,clicks:0,use:0,calc:false,rev:0,rpk:0}],
+  pages:[{path:'/calc',n:6,v:6,w:6,start:4,calcs:3,clicks:1,use:50,calc:true,rev:0.5,rpk:83.33},{path:'/other',n:1,v:1,w:1,start:0,calcs:0,clicks:0,use:0,calc:false,rev:0,rpk:0}],
   src:[{ref:'(direct)',n:1,calcs:0,use:0,clicks:1},{ref:'google.com',n:3,calcs:3,use:100,clicks:0},{ref:'bing.com',n:3,calcs:0,use:0,clicks:0}],
-  dev:[{dev:'desktop',n:4,c:2},{dev:'mobile',n:3,c:1}],
+  dev:[{dev:'desktop',n:4,w:4,c:2},{dev:'mobile',n:3,w:3,c:1}],
   buckets:[{path:'/calc',props:'{"balance":"5000+"}',n:3}],
   fields:[{path:'/other',f:'rate',n:1}],
   f:{pv:7,start:4,res:3,cta:1},
-  ins:[{t:'good',m:'/calc earns the most from offer clicks: $0.5 (83.33 per 1,000 visitors). Keep the offer slot here.'},{t:'warn',m:'Mobile finishes calculations 50% less than desktop. Test the calculator on a phone.'},{t:'warn',m:'Most people quit at field "rate" on /other (1 exits). Simplify or add a hint there.'}],
+  ins:[{t:'good',m:'/calc earns the most from offer clicks: $0.5 estimated (all-time), $83.33 per 1,000 visitors in the last 7 day(s). Keep the offer slot here.'},{t:'warn',m:'Mobile finishes calculations 33% less than desktop. Test the calculator on a phone.'},{t:'warn',m:'Most people quit at field "rate" on /other (1 exits). Simplify or add a hint there.'}],
   cpc:0.5,idwin:7};
  check('golden: stats output for a fixed dataset is unchanged',gold,expected)}
+
+
+// ---- v0.10: mixed-age regression (chart, insights, mobile comparison) and exact
+// cutoff boundary. Rows are inserted after boot, so maintenance has not touched them.
+{const mdb='/tmp/cp-test-mix-'+Date.now()+'.db';
+ const pm=await boot(8185,{...SEC,RETENTION_DAYS:'90',VID_RETENTION_DAYS:'2',FIELDS:'rate'},mdb);
+ const now=Date.now(),cut=now-2*864e5;
+ {const d=new DatabaseSync(mdb);
+  const ins=d.prepare('insert into ev(ts,site,path,name,ref,dev,vid,vis) values(?,?,?,?,?,?,?,?)');
+  // 40 OLD mobile+desktop pageviews on /m (expired, not yet erased), no completions
+  for(let i=0;i<40;i++)ins.run(cut-3600e3-i*1000,'mix','/m','pageview','x',i%2?'mobile':'desktop','o'+i,'ov'+i);
+  // 10 FRESH: 5 desktop (all finish), 5 mobile (none finish)
+  for(let i=0;i<10;i++){const dv=i<5?'desktop':'mobile';ins.run(now-3600e3-i*1000,'mix','/m','pageview','x',dv,'f'+i,'fv'+i);
+   if(i<5){ins.run(now-3600e3+500-i*1000,'mix','/m','calc_start','x',dv,'f'+i,'fv'+i);ins.run(now-3600e3+900-i*1000,'mix','/m','calc_result','x',dv,'f'+i,'fv'+i)}}
+  // exact boundary: 10 s outside and 10 s inside the window
+  ins.run(cut-10e3,'edge','/b','pageview','x','desktop','edge-out','e1');
+  ins.run(cut+10e3,'edge','/b','pageview','x','desktop','edge-in','e2');
+  d.close()}
+ const ms=await (await fetch('http://127.0.0.1:8185/api/stats?site=mix',{headers:H})).json();
+ const pgm=ms.pages.find(x=>x.path=='/m');
+ check('mixed ages: all-time views vs windowed sessions',[pgm.n,pgm.w],[50,10]);
+ check('mixed ages: chart pageviews and completions come from the same window',[ms.series.reduce((a,x)=>a+x.pv,0),ms.series.reduce((a,x)=>a+x.calcs,0)],[10,5]);
+ check('mixed ages: use rate divides windowed finishes by windowed visits',pgm.use,50);
+ const mob=ms.dev.find(x=>x.dev=='mobile'),dsk=ms.dev.find(x=>x.dev=='desktop');
+ check('mixed ages: device views all-time, windowed views and finishes separate',[mob.n,mob.w,mob.c,dsk.n,dsk.w,dsk.c],[25,5,0,25,5,5]);
+ check('mixed ages: mobile insight compares windowed rates (0% vs 100% = 100% less)',ms.ins.some(i=>/^Mobile finishes calculations 100% less than desktop/.test(i.m)),true);
+ check('mixed ages: weakest-page insight uses the windowed rate (50%), not finishes over all-time views',ms.ins.some(i=>/^\/m: only 50% of visitors finish/.test(i.m)),true);
+ const es=await (await fetch('http://127.0.0.1:8185/api/stats?site=edge',{headers:H})).json();
+ check('cutoff boundary: all-time pageviews 2, windowed visitor 1 (10 s inside counts, 10 s outside does not)',[es.tot.pv,es.tot.visitors,es.pages[0].v],[2,1,1]);
+ pm.kill()}
+
+// ---- v0.10: max-sites cap and the proxy secret
+{const pc=await boot(8184,{...SEC,MAX_SITES:'2'});
+ const ps=(s)=>fetch('http://127.0.0.1:8184/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s,u:'/',n:'pageview'})});
+ for(const s of ['a1','a2','a3','a1'])await ps(s);
+ await sleep(200);
+ const cnt=async s=>(await (await fetch('http://127.0.0.1:8184/api/stats?site='+s,{headers:H})).json()).tot.pv;
+ check('MAX_SITES: first two ids stored, third dropped, known id still accepted',[await cnt('a1'),await cnt('a2'),await cnt('a3')],[2,1,0]);
+ pc.kill()}
+{const pp=await boot(8183,{...SEC,TRUST_PROXY:'1',PROXY_SECRET:'p7d2c9e41a8b3f60d5e2',RATE_PER_MIN:'3'});
+ const pe=(ip,sec)=>fetch('http://127.0.0.1:8183/e',{method:'POST',headers:{'user-agent':'t','x-forwarded-for':ip,...(sec?{'x-proxy-secret':sec}:{})},body:JSON.stringify({s:'t',u:'/',n:'pageview'})}).then(r=>r.status);
+ const direct=[];for(let i=0;i<5;i++)direct.push(await pe('9.9.9.'+i));
+ check('PROXY_SECRET: a direct request cannot dodge the limiter with a spoofed X-Forwarded-For',direct,[204,204,204,429,429]);
+ const via=[];for(let i=0;i<5;i++)via.push(await pe('8.8.8.'+(i<4?1:2),'p7d2c9e41a8b3f60d5e2'));
+ check('PROXY_SECRET: requests from the proxy are limited per forwarded address',via,[204,204,204,429,204]);
+ pp.kill()}
 
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);
