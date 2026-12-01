@@ -12,5 +12,6 @@ var lbl=function(e){return (e.getAttribute('aria-label')||e.name||e.id||e.placeh
 window.umami.track=function(n,p){if(n=='calculator-result'||n=='calc_result')done=1;orig(n,p)};
 function touch(e){var t=e.target;if(!t||!t.closest||!t.closest('main')||!/^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName))return;last=lbl(t);if(!started){started=1;send('calc_start')}}
 document.addEventListener('input',touch,true);document.addEventListener('change',touch,true);
-addEventListener('pagehide',function(){if(started&&!done&&last){send('field_exit',{field:last});started=0}});
+function leave(){if(started&&!done&&last){send('field_exit',{field:last});started=0}}
+addEventListener('pagehide',leave);document.addEventListener('visibilitychange',function(){if(document.visibilityState=='hidden')leave()});
 })();
