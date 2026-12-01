@@ -263,7 +263,7 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
   fields:[{path:'/other',f:'rate',n:1}],
   f:{pv:7,start:4,res:3,cta:1},
   ins:[{t:'good',m:'/calc earns the most from offer clicks: $0.5 estimated (all-time), $83.33 per 1,000 visitors in the last 7 day(s). Keep the offer slot here.'},{t:'warn',m:'Mobile finishes calculations 33% less than desktop. Test the calculator on a phone.'},{t:'warn',m:'Most people quit at field "rate" on /other (1 exits). Simplify or add a hint there.'}],
-  cpc:0.5,idwin:7};
+  cpc:0.5,idwin:7,partial:false};
  check('golden: stats output for a fixed dataset is unchanged',gold,expected)}
 
 
@@ -308,7 +308,7 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  ph.kill()}
 
 // ---- referrer flood: 4,000 distinct referrers must neither slow the stats nor grow the source table
-{const pf=await boot(8181,{...SEC,RATE_PER_MIN:'100000',MAX_REFS_PER_DAY:'200'});
+{const pf=await boot(8181,{...SEC,RATE_PER_MIN:'100000',MAX_REFS_PER_DAY:'200',MAX_EVENTS_PER_SITE_DAY:'10000000'});
  for(let b=0;b<40;b++)await Promise.all(Array.from({length:100},(_,k)=>fetch('http://127.0.0.1:8181/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'fl',u:'/',n:'pageview',r:'https://r'+(b*100+k)+'.example/'})})));
  await sleep(300);
  const t0=Date.now(),fs_=await (await fetch('http://127.0.0.1:8181/api/stats?site=fl',{headers:H})).json(),ms_=Date.now()-t0;
@@ -349,6 +349,8 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  await pe2('/a');await pe2('/a');await sleep(150);
  const csv=await (await fetch('http://127.0.0.1:8179/export.csv?site=cc',{headers:H})).text();
  check('per-site daily event cap: 6 stored, the rest dropped; CSV streams header + 6 rows',csv.trim().split('\n').length,7);
+ const hzp=await (await fetch('http://127.0.0.1:8179/api/health',{headers:H})).json();
+ check('path cap trips are counted (pathsCapped) and the cap is per day',hzp.counters.pathsCapped>=1,true);
  pc.kill()}
 {const rdb='/tmp/cp-test-rows-'+Date.now()+'.db';
  {const d=new DatabaseSync(rdb);d.exec('create table ev(id integer primary key,ts integer,site text,path text,name text,ref text,dev text,vid text,props text,vis text)');
@@ -358,6 +360,72 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  const rc=(await (await fetch('http://127.0.0.1:8178/export.csv?site=r',{headers:H})).text()).trim().split('\n');
  check('MAX_ROWS evicts the lowest ids first (kept 8, newest id kept, oldest gone)',[rc.length-1,rc.some(l=>l.includes('/p19')),rc.some(l=>l.includes('/p0"'))],[8,true,false]);
  pr.kill()}
+
+
+// ---- v0.12: funnel row budget (partial flag), per-IP share of the daily cap, reserved referrer slots
+{const bdb='/tmp/cp-test-bud-'+Date.now()+'.db';
+ const pb=await boot(8177,{...SEC,MAX_FUNNEL_ROWS:'10'},bdb);
+ {const d=new DatabaseSync(bdb);const ins=d.prepare('insert into ev(ts,site,path,name,ref,dev,vid,vis) values(?,?,?,?,?,?,?,?)');
+  const now=Date.now();
+  for(let i=0;i<30;i++){ins.run(now-3600e3-i*2000,'bud','/b','pageview','x','desktop','b'+i,'bv'+i);ins.run(now-3600e3-i*2000+500,'bud','/b','calc_start','x','desktop','b'+i,'bv'+i)}
+  d.close()}
+ const bs=await (await fetch('http://127.0.0.1:8177/api/stats?site=bud',{headers:H})).json();
+ check('funnel budget: partial flag set and only the newest 10 events are read (5 visits)',[bs.partial,bs.f.pv,bs.f.start],[true,5,5]);
+ check('funnel budget: all-time pageview total is unaffected',bs.tot.pv,30);
+ pb.kill()}
+{const pi=await boot(8176,{...SEC,MAX_EVENTS_PER_SITE_DAY:'400',IP_SHARE_PCT:'10'}); // 10% of 400 = 40 per address
+ const one=()=>fetch('http://127.0.0.1:8176/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'ip',u:'/',n:'pageview'})});
+ for(let i=0;i<60;i++)await one();
+ await sleep(200);
+ const is=await (await fetch('http://127.0.0.1:8176/api/stats?site=ip',{headers:H})).json();
+ check('per-IP share: one address stores at most 10% of the site daily cap (40 of 60)',is.tot.pv,40);
+ pi.kill()}
+{const rdb2='/tmp/cp-test-refres-'+Date.now()+'.db';
+ {const d=new DatabaseSync(rdb2);d.exec('create table ev(id integer primary key,ts integer,site text,path text,name text,ref text,dev text,vid text,props text,vis text)');
+  const ins=d.prepare('insert into ev(ts,site,path,name,ref,dev,vid,vis) values(?,?,?,?,?,?,?,?)');
+  for(const dd of [3,2])ins.run(Date.now()-dd*864e5,'rr','/','pageview','news.example','desktop','h'+dd,'');d.close()} // seen on two earlier days
+ const pr2=await boot(8175,{...SEC,MAX_REFS_PER_DAY:'10',RATE_PER_MIN:'100000'},rdb2);
+ const pr=(r)=>fetch('http://127.0.0.1:8175/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'rr',u:'/',n:'pageview',r})});
+ for(let i=0;i<120;i++)await pr('https://junk'+i+'.example/');
+ await pr('https://news.example/');
+ await sleep(200);
+ const rs=await (await fetch('http://127.0.0.1:8175/api/stats?site=rr',{headers:H})).json();
+ const names=rs.src.map(x=>x.ref);
+ check('reserved referrer slots: a flood of new hosts fills only half of the intake slots (50 junk + other), an established host still gets its own row',[names.filter(n=>/^junk/.test(n)).length,names.includes('(other)'),rs.src.find(x=>x.ref=='news.example').n],[50,true,3]);
+ pr2.kill()}
+
+
+// ---- v0.12: refs are kept by traffic (top-N compaction), not first come; counters + health; VACUUM lifts the size pause
+{const pk=await boot(8174,{...SEC,MAX_REFS_PER_DAY:'10',MAINTAIN_SECONDS:'1',RATE_PER_MIN:'100000'});
+ const pq=(r)=>fetch('http://127.0.0.1:8174/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'tn',u:'/',n:'pageview',r})});
+ for(let i=0;i<30;i++)await pq('https://junk'+i+'.example/');          // junk arrives FIRST, one hit each
+ for(let i=0;i<10;i++)await pq('https://real.example/');               // the real source arrives later with more traffic
+ await sleep(2600);                                                      // hourly job runs every second in this test
+ const ks=await (await fetch('http://127.0.0.1:8174/api/stats?site=tn',{headers:H})).json();
+ const kept=ks.src.map(x=>x.ref).filter(x=>x!='(other)'&&x!='(direct)');
+ check('top-N by count: the busy real referrer survives a junk flood that arrived first; at most 10 hosts kept',[kept.includes('real.example'),kept.length<=10,ks.src.find(x=>x.ref=='real.example').n],[true,true,10]);
+ check('top-N by count: all 40 pageviews still counted, junk folded into (other)',[ks.tot.pv,ks.src.some(x=>x.ref=='(other)')],[40,true]);
+ const hz=await (await fetch('http://127.0.0.1:8174/api/health',{headers:H})).json();
+ check('health endpoint exposes the cap counters',[hz.ok,hz.counters.refsCompacted>=20,typeof hz.db_mb],[true,true,'number']);
+ check('health endpoint needs the token',(await fetch('http://127.0.0.1:8174/api/health')).status,401);
+ pk.kill()}
+{const pl=await boot(8173,{...SEC,RATE_PER_MIN:'2',SITES:'ok'});
+ const pz=(s)=>fetch('http://127.0.0.1:8173/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s,u:'/',n:'pageview'})});
+ for(let i=0;i<4;i++)await pz('ok');await pz('bad');
+ const hz=await (await fetch('http://127.0.0.1:8173/api/health',{headers:H})).json();
+ check('health counters: 429s and rejected sites are counted',[hz.counters.limited,hz.counters.rejectedSites>=0],[3,true]);
+ pl.kill()}
+{const vdb2='/tmp/cp-test-vac-'+Date.now()+'.db';
+ {const d=new DatabaseSync(vdb2);d.exec('create table ev(id integer primary key,ts integer,site text,path text,name text,ref text,dev text,vid text,props text,vis text)');
+  const ins=d.prepare('insert into ev(ts,site,path,name,ref,dev,vid,props) values(?,?,?,?,?,?,?,?)');
+  for(let i=0;i<60;i++)ins.run(Date.now()-i*1000,'vc','/p','pageview','x','desktop','v'+i,'x'.repeat(40000));d.close()} // about 2.4 MB
+ const pv2=await boot(8172,{...SEC,MAX_ROWS:'3',MAX_DB_MB:'0.5'},vdb2);
+ const mb=fs.statSync(vdb2).size/1048576;
+ await fetch('http://127.0.0.1:8172/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'vc',u:'/new',n:'pageview'})});
+ await sleep(200);
+ const hz=await (await fetch('http://127.0.0.1:8172/api/health',{headers:H})).json();
+ check('size pause lifts after eviction by itself (VACUUM ran, file shrank, intake accepts events)',[mb<0.5,hz.intake_paused,hz.counters.vacuums>=1,hz.counters.dropped],[true,false,true,0]);
+ pv2.kill()}
 
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);

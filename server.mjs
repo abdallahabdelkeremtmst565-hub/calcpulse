@@ -59,26 +59,53 @@ const MAX_SITES = Number(process.env.MAX_SITES || 50);
 // Distinct referrer hosts accepted per site per UTC day; later new ones are stored
 // as '(other)'. Bounds what a referrer flood can add to the source table.
 const MAX_REFS = Number(process.env.MAX_REFS_PER_DAY || 200);
+const MAX_FUNNEL_ROWS = Number(process.env.MAX_FUNNEL_ROWS || 200000); // newest in-window funnel events read per stats call
 const MAX_PATHS = Number(process.env.MAX_PATHS || 200);               // distinct page paths per site; the rest become '/(other)'
-const MAX_EVENTS_DAY = Number(process.env.MAX_EVENTS_PER_SITE_DAY || 500000); // events stored per site per UTC day
+const MAX_EVENTS_DAY = Number(process.env.MAX_EVENTS_PER_SITE_DAY || 50000); // events stored per site per UTC day
 const MAX_DB_MB = Number(process.env.MAX_DB_MB || 2048);              // intake pauses while the database file is larger
 const SITE_RATE = Number(process.env.SITE_RATE_PER_MIN || 6000);      // events per site per minute, all clients together
 const STATS_TTL = Number(process.env.STATS_CACHE_SECONDS ?? 30) * 1000; // 0 disables the stats cache
-const C = { limited: 0, siteLimited: 0, rejectedSites: 0, rejectedOrigins: 0, dropped: 0, slowStats: 0, maxStatsMs: 0 };
-const dayRefs = new Map(); // 'site|day' -> Set of refs (rebuilt from the database after a restart)
+const C = { refsCapped: 0, pathsCapped: 0, refsCompacted: 0, vacuums: 0, ipCapped: 0, limited: 0, siteLimited: 0, rejectedSites: 0, rejectedOrigins: 0, dropped: 0, slowStats: 0, maxStatsMs: 0 };
+// Intake accepts up to 10x MAX_REFS_PER_DAY distinct hosts per day (a soft ceiling that
+// bounds growth); the hourly compaction (compactRefs) then keeps only the top
+// MAX_REFS_PER_DAY by traffic, established hosts first, and folds the rest into
+// '(other)'. So the first hosts to arrive do not win: the busiest ones do, and a junk
+// flood is folded away again. Half of the intake slots are reserved for "established" hosts: referrers seen on at least
+// two earlier days. A flood of brand-new hosts can fill only the other half, so real
+// traffic sources keep their own rows.
+const dayRefs = new Map(); // 'site|day' -> { set, est, fresh } (rebuilt from the database after a restart)
 const refKey = (site, ref) => {
   const day = new Date().toISOString().slice(0, 10), k = site + '|' + day;
-  let set = dayRefs.get(k);
-  if (!set) {
+  let st = dayRefs.get(k);
+  if (!st) {
     for (const old of dayRefs.keys()) if (!old.endsWith('|' + day)) dayRefs.delete(old);
     const from = Date.parse(day + 'T00:00:00Z');
-    set = new Set(db.prepare('select distinct ref from ev where site=? and ts>=?').all(site, from).map(e => e.ref));
-    dayRefs.set(k, set);
+    const set = new Set(db.prepare('select distinct ref from ev where site=? and ts>=?').all(site, from).map(e => e.ref));
+    const est = new Set(db.prepare("select ref from ev where site=? and ts<? group by ref having count(distinct strftime('%Y-%m-%d', ts/1000, 'unixepoch')) >= 2 limit 1000").all(site, from).map(e => e.ref));
+    let fresh = 0; for (const x of set) if (!est.has(x)) fresh++;
+    st = { set, est, fresh };
+    dayRefs.set(k, st);
   }
-  if (set.has(ref)) return ref;
-  if (set.size >= MAX_REFS) return '(other)';
-  set.add(ref);
+  if (st.set.has(ref)) return ref;
+  if (st.set.size >= MAX_REFS * 10) { C.refsCapped++; return '(other)'; }
+  if (!st.est.has(ref)) {
+    if (st.fresh >= MAX_REFS * 5) { C.refsCapped++; return '(other)'; }
+    st.fresh++;
+  }
+  st.set.add(ref);
   return ref;
+};
+// One client address may use at most IP_SHARE_PCT percent of a site's daily event cap.
+const IP_SHARE = Number(process.env.IP_SHARE_PCT || 5) / 100;
+let ipDay = '', ipCounts = new Map();
+const ipOver = (site, ip) => {
+  const day = new Date().toISOString().slice(0, 10);
+  if (day != ipDay) { ipDay = day; ipCounts = new Map(); }
+  const k = site + '|' + ip;
+  if (!ipCounts.has(k) && ipCounts.size >= 50000) ipCounts.delete(ipCounts.keys().next().value);
+  const n = (ipCounts.get(k) || 0) + 1;
+  ipCounts.set(k, n);
+  return n > Math.max(20, MAX_EVENTS_DAY * IP_SHARE);
 };
 // Optional allowlists.
 const SITES = process.env.SITES ? new Set(process.env.SITES.split(',')) : null;           // site ids to accept
@@ -129,7 +156,7 @@ const eraseOldIds = () => db.prepare(
   "update ev set vid = 'erased-' || id, vis = '' where ts < ? and vid not like 'erased-%'"
 ).run(Date.now() - VID_RETENTION_DAYS * 864e5);
 // Row cap: past MAX_ROWS the oldest rows go first, so size is bounded as well as age.
-const MAX_ROWS = Number(process.env.MAX_ROWS || 5000000);
+const MAX_ROWS = Number(process.env.MAX_ROWS || 1000000);
 const evictOldest = () => {
   const n = db.prepare('select count(*) n from ev').get().n;
   if (n > MAX_ROWS) {
@@ -137,11 +164,32 @@ const evictOldest = () => {
     console.error('MAX_ROWS=' + MAX_ROWS + ' exceeded: dropped the ' + (n - MAX_ROWS) + ' oldest rows.');
   }
 };
+const compactRefs = () => {
+  const from = Date.now() - 7 * 864e5;
+  for (const { site } of db.prepare('select distinct site from ev').all()) {
+    const rows = db.prepare("select ref, count(*) n, count(distinct strftime('%Y-%m-%d', ts/1000, 'unixepoch')) dd from ev where site=? and ts>=? and ref not in ('(other)','(direct)') group by ref").all(site, from);
+    if (rows.length <= MAX_REFS) continue;
+    rows.sort((x, y) => (y.dd >= 2) - (x.dd >= 2) || y.n - x.n || (x.ref < y.ref ? -1 : 1));
+    const fold = db.prepare("update ev set ref='(other)' where site=? and ref=?");
+    for (const x of rows.slice(MAX_REFS)) { fold.run(site, x.ref); C.refsCompacted++; }
+  }
+  dayRefs.clear(); // intake slots are rebuilt from what is left
+};
+// The file does not shrink when rows are deleted. When it is over the size cap after
+// the age and row purges, VACUUM it so the pause lifts without a manual step.
+const vacuumIfFull = () => {
+  checkDbSize();
+  if (!dbFull) return;
+  try { db.exec('VACUUM'); C.vacuums++; } catch (e) { console.error('VACUUM failed:', e.message); }
+  checkDbSize();
+};
+let logged = {};
 const maintain = () => {
-  purgeOld(); evictOldest(); eraseOldIds(); checkDbSize();
-  if (C.limited || C.siteLimited || C.rejectedSites || C.rejectedOrigins || C.dropped || C.slowStats)
-    console.error('last hour: ' + JSON.stringify(C));
-  for (const k of Object.keys(C)) C[k] = 0;
+  purgeOld(); evictOldest(); compactRefs(); eraseOldIds(); vacuumIfFull();
+  const delta = {};
+  for (const k of Object.keys(C)) if (C[k] != (logged[k] || 0) && k != 'maxStatsMs') delta[k] = C[k] - (logged[k] || 0);
+  if (Object.keys(delta).length) console.error('since last run: ' + JSON.stringify(delta));
+  logged = { ...C };
 };
 
 // ---- rate limiting (in memory, per process) -------------------------------------
@@ -164,12 +212,17 @@ const dayCount = site => {
   return dayCounts.get(k);
 };
 const bumpDay = site => dayCounts.set(site + '|' + today(), dayCount(site) + 1);
-const sitePaths = new Map(); // site -> Set of paths seen (rebuilt from the database after a restart)
+const sitePaths = new Map(); // 'site|day' -> Set of paths seen today (the cap expires every UTC day)
 const pathKey = (site, path) => {
-  let set = sitePaths.get(site);
-  if (!set) { set = new Set(db.prepare('select distinct path from ev where site=?').all(site).map(e => e.path)); sitePaths.set(site, set); }
+  const day = today(), k = site + '|' + day;
+  let set = sitePaths.get(k);
+  if (!set) {
+    for (const old of sitePaths.keys()) if (!old.endsWith('|' + day)) sitePaths.delete(old);
+    set = new Set(db.prepare('select distinct path from ev where site=? and ts>=?').all(site, Date.parse(day + 'T00:00:00Z')).map(e => e.path));
+    sitePaths.set(k, set);
+  }
   if (set.has(path)) return path;
-  if (set.size >= MAX_PATHS) return '/(other)';
+  if (set.size >= MAX_PATHS) { C.pathsCapped++; return '/(other)'; }
   set.add(path);
   return path;
 };
@@ -183,7 +236,7 @@ const checkDbSize = () => {
   } catch {}
 };
 maintain();
-setInterval(maintain, 36e5).unref(); // hourly
+setInterval(maintain, Number(process.env.MAINTAIN_SECONDS || 3600) * 1000).unref(); // hourly
 let knownSites = null; // loaded lazily; kept in memory afterwards
 const siteAllowed = site => {
   if (SITES) return SITES.has(site);
@@ -289,6 +342,7 @@ function handleEvent(q, r) {
       let path = /^\/[\w\-./%~]{0,119}$/.test(String(j.u)) ? String(j.u) : '/(other)';
       path = pathKey(site, path);
       if (dbFull || dayCount(site) >= MAX_EVENTS_DAY) { C.dropped++; throw 0; }
+      if (ipOver(site, ip)) { C.ipCapped++; throw 0; }
       const vid = crypto.createHash('sha256').update(salt() + ip + (q.headers['user-agent'] || '')).digest('hex').slice(0, 12);
       const vis = /^[a-z0-9]{8,32}$/.test(String(j.i || ''))
         ? crypto.createHash('sha256').update(salt() + vid + j.i).digest('hex').slice(0, 10) : '';
@@ -363,29 +417,51 @@ function handleStats(q, r, u) {
   // Offer clicks inside the identifier window: the click base of the per-1,000-
   // visitors figure, so its window matches the visitor count it is divided by.
   const ckw = Object.fromEntries(g("select path, count(*) n from ev where site=? and name='cta_click' and " + LIVE + " group by path").map(e => [e.path, e.n]));
-  // Ordered funnel per visit: every pageview opens a new visit for that visitor
-  // and page; calc_start, calc_result and cta_click attach to the latest visit,
-  // in that order only. Every figure counts a finished visit once, however many
-  // calc_result events it sent.
-  const of = {}, cur = {};
-  for (const e of g("select vid, vis, path, name, ref, dev, ts from ev where site=? and " + LIVE + " and name in ('pageview','calc_start','calc_result','cta_click') order by ts, id")) {
-    const k = e.vid + '|' + (e.vis || '') + '|' + e.path;
-    const o = of[e.path] ??= { sess: 0, start: 0, res: 0, cta: 0 };
-    if (e.name == 'pageview') {
-      o.sess++;
-      cur[k] = { ref: e.ref, dev: e.dev };
-      continue;
+  // Ordered funnel per visit, rolled up in SQL: every pageview opens a new visit for
+  // that visitor and page; calc_start, calc_result and cta_click attach to the latest
+  // visit, in that order only (a result counts only after a start, a click only after
+  // that result). Every figure counts a finished visit once, however many calc_result
+  // events it sent. The database does the per-visit work with window functions and
+  // returns one row per (page, source, device, result day) instead of one per event.
+  // Budget: at most MAX_FUNNEL_ROWS of the newest in-window funnel events are read;
+  // past that the figures cover only those newest rows and the payload says partial.
+  const FN = "name in ('pageview','calc_start','calc_result','cta_click')";
+  const nFun = g("select count(*) n from ev where site=? and " + LIVE + " and " + FN)[0].n;
+  let partial = false, FLOOR = '';
+  if (nFun > MAX_FUNNEL_ROWS) {
+    partial = true;
+    const t = g("select ts from ev where site=? and " + LIVE + " and " + FN + " order by ts desc limit 1 offset " + (MAX_FUNNEL_ROWS - 1))[0];
+    if (t) FLOOR = " and ts >= " + Number(t.ts);
+  }
+  const of = {};
+  const O0 = p => of[p] ??= { sess: 0, start: 0, res: 0, cta: 0 };
+  for (const x of g(`
+    with e as (
+      select vid, coalesce(vis,'') vis, path, name, ref, dev, ts,
+             row_number() over (partition by vid, coalesce(vis,''), path order by ts, id) rn
+      from ev where site=? and ${LIVE} and ${FN}${FLOOR}),
+    v as (
+      select *, sum(name='pageview') over (partition by vid, vis, path order by rn) vn from e),
+    w as (
+      select *, min(case when name='calc_start' then rn end) over (partition by vid, vis, path, vn) s_rn from v where vn > 0),
+    w2 as (
+      select *, min(case when name='calc_result' and rn > s_rn then rn end) over (partition by vid, vis, path, vn) r_rn from w),
+    seg as (
+      select path, max(case when name='pageview' then ref end) ref, max(case when name='pageview' then dev end) dev,
+             max(s_rn is not null) st,
+             min(case when name='calc_result' and rn > s_rn then ts end) rts,
+             max(case when name='cta_click' and rn > r_rn then 1 else 0 end) cta
+      from w2 group by vid, vis, path, vn)
+    select path, ref, dev, strftime('%Y-%m-%d', rts/1000, 'unixepoch') d,
+           count(*) sess, sum(st) st, sum(rts is not null) res, sum(cta) cta
+    from seg group by path, ref, dev, d`)) {
+    const o = O0(x.path);
+    o.sess += x.sess; o.start += x.st; o.res += x.res; o.cta += x.cta;
+    if (x.res) {
+      (DAY[x.d] ??= { d: x.d, pv: 0, calcs: 0 }).calcs += x.res;
+      SRCV[x.ref] = (SRCV[x.ref] || 0) + x.res;
+      DEVV[x.dev] = (DEVV[x.dev] || 0) + x.res;
     }
-    const c = cur[k];
-    if (!c) continue;
-    if (e.name == 'calc_start' && !c.s) { c.s = 1; o.start++; }
-    else if (e.name == 'calc_result' && c.s && !c.r) {
-      c.r = 1; o.res++;
-      (DAY[dayName(e.ts)] ??= { d: dayName(e.ts), pv: 0, calcs: 0 }).calcs++;
-      SRCV[c.ref] = (SRCV[c.ref] || 0) + 1;
-      DEVV[c.dev] = (DEVV[c.dev] || 0) + 1;
-    }
-    else if (e.name == 'cta_click' && c.r && !c.c) { c.c = 1; o.cta++; }
   }
   const series = Object.values(DAY).sort((a, b) => a.d < b.d ? -1 : 1);
   const O = p => of[p] || { sess: 0, start: 0, res: 0, cta: 0 };
@@ -441,7 +517,7 @@ function handleStats(q, r, u) {
   }
   if (fields.length) ins.push({ t: 'warn', m: `Most people quit at field "${fields[0].f}" on ${fields[0].path} (${fields[0].n} exits). Simplify or add a hint there.` });
 
-  const body = JSON.stringify({ tot, series, pages, src, dev, buckets, fields, f, ins, cpc: CPC, idwin: VID_RETENTION_DAYS });
+  const body = JSON.stringify({ tot, series, pages, src, dev, buckets, fields, f, ins, cpc: CPC, idwin: VID_RETENTION_DAYS, partial });
   const ms = Date.now() - t0;
   C.maxStatsMs = Math.max(C.maxStatsMs, ms);
   if (ms > 1000) { C.slowStats++; console.error('slow /api/stats for site ' + s + ': ' + ms + ' ms'); }
@@ -499,11 +575,16 @@ const sendStatic = (q, r, name, type, extra = {}) => {
 http.createServer((q, r) => {
   for (const [k, v] of Object.entries(SEC_HEADERS)) r.setHeader(k, v); // every response, including 404, 429, 403
   const u = new URL(q.url, 'http://x');
-  if (u.pathname == '/api/stats' || u.pathname == '/export.csv') {
+  if (u.pathname == '/api/stats' || u.pathname == '/export.csv' || u.pathname == '/api/health') {
     if (!authed(q)) { r.writeHead(401, { 'content-type': 'text/plain', ...SEC_HEADERS }); return r.end('token required'); }
   }
   if (u.pathname == '/t.js') return sendStatic(q, r, 'tracker.js', 'text/javascript', { 'access-control-allow-origin': '*' });
   if (u.pathname == '/e' && q.method == 'POST') return handleEvent(q, r);
+  if (u.pathname == '/api/health') {
+    let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
+    r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+    return r.end(JSON.stringify({ ok: true, version: '0.12', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
+  }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);
   if (u.pathname == '/dash.js' || u.pathname == '/dash.css')
