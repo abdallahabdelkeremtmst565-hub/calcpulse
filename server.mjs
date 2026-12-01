@@ -538,7 +538,8 @@ function handleStats(q, r, u) {
   // Erased markers are excluded too. (The cutoff is a number built from Date.now(),
   // so inlining it is safe.)
   const LIVE = "ts >= " + (Date.now() - VID_RETENTION_DAYS * 864e5) + " and vid not like 'erased-%'";
-  const tot = g("select count(*) pv, count(distinct case when " + LIVE + " then vid end) visitors from ev where site=? and name='pageview'")[0];
+  // uniq = unique views: one per visitor (daily pseudonym) per page, like GoatCounter's one count per session per path.
+  const tot = g("select count(*) pv, count(distinct case when " + LIVE + " then vid end) visitors, count(distinct case when " + LIVE + " then vid || '|' || path end) uniq from ev where site=? and name='pageview'")[0];
   const dayName = ts => new Date(ts).toISOString().slice(0, 10);
   const DAY = {}, SRCV = {}, DEVV = {};
   // Chart series: pageviews and completions both come from the identifier window,
@@ -726,7 +727,7 @@ http.createServer((q, r) => {
   if (u.pathname == '/api/health') {
     let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return r.end(JSON.stringify({ ok: true, version: '0.15.2', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
+    return r.end(JSON.stringify({ ok: true, version: '0.15.3', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
   }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);

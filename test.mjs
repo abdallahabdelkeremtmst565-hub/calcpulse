@@ -34,11 +34,15 @@ await ov({n:'field_exit',p:{field:'rate',offer:'card-a',note:'x'}},'aaaaaaaa');
 // a visit that sends the same result three times counts once in every figure (source, device, day)
 const rp=(b)=>fetch(U+'/e',{method:'POST',headers:{...PX,'x-forwarded-for':'7.7.7.7','user-agent':'t'},body:JSON.stringify({s:'rep',w:500,u:'/loan',i:'cccccccc',r:'https://news.example/x',...b})});
 for(const n of['pageview','calc_start','calc_result','calc_result','calc_result'])await rp({n});
+const uq=(ip,u,i)=>fetch(U+'/e',{method:'POST',headers:{...PX,'x-forwarded-for':ip,'user-agent':'t'},body:JSON.stringify({s:'uq',w:1200,u,n:'pageview',i})});
+for(const [ip,u,i] of [['8.8.1.1','/a','u0000001'],['8.8.1.1','/a','u0000002'],['8.8.1.1','/a','u0000003'],['8.8.1.1','/b','u0000004'],['8.8.1.1','/b','u0000005'],['8.8.2.2','/a','u0000006']])await uq(ip,u,i);
 await sleep(300);
 const get=(path,h=H)=>fetch(U+path,{headers:h});
 const s=await (await get('/api/stats?site=t')).json();
 const pg=s.pages.find(x=>x.path=='/loan'),csv=await (await get('/export.csv?site=t')).text(),rt=s.buckets.find(b=>b.path=='/rt');
 check('pageviews counted, bot and bad event dropped',s.tot.pv,14);
+{const su=await (await get('/api/stats?site=uq')).json();
+ check('unique views: one per visitor per page next to raw pageviews (6 views, 2 visitors, 3 unique)',[su.tot.pv,su.tot.visitors,su.tot.uniq],[6,2,3]);}
 check('visits (every pageview is a visit)',s.f.pv,14);
 check('/loan started (ordered, per visit)',pg.start,9);
 check('/loan finished (ordered, per visit)',pg.calcs,7);
@@ -255,7 +259,7 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  await sleep(300);
  const gold=await (await fetch(G+'/api/stats?site=gold',{headers:H})).json();pgold.kill();
  gold.series=gold.series.map(({d,...rest})=>rest); // dates depend on the day the test runs
- const expected={tot:{pv:7,visitors:7},series:[{pv:7,calcs:3}],
+ const expected={tot:{pv:7,visitors:7,uniq:7},series:[{pv:7,calcs:3}],
   pages:[{path:'/calc',n:6,v:6,w:6,start:4,calcs:3,clicks:1,use:50,calc:true,rev:0.5,rpk:83.33},{path:'/other',n:1,v:1,w:1,start:0,calcs:0,clicks:0,use:0,calc:false,rev:0,rpk:0}],
   src:[{ref:'(direct)',n:1,calcs:0,use:0,clicks:1},{ref:'bing.com',n:3,calcs:0,use:0,clicks:0},{ref:'google.com',n:3,calcs:3,use:100,clicks:0}],
   dev:[{dev:'desktop',n:4,w:4,c:2},{dev:'mobile',n:3,w:3,c:1}],
