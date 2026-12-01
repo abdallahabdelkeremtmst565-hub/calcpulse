@@ -30,9 +30,10 @@ All screenshots use simulated demo data (the dashboard shows a "DEMO DATA" banne
 
 ## Run
 ```
-TOKEN=$(openssl rand -hex 24) SECRET=$(openssl rand -hex 24) TRUST_PROXY=1 node --no-warnings server.mjs   # Node 22.5+
+npm run genkey          # prints a fresh TOKEN and SECRET (uses crypto.randomBytes)
+TOKEN=... SECRET=... TRUST_PROXY=1 node --no-warnings server.mjs   # Node 22.5+
 ```
-The server refuses to start unless `TOKEN` and `SECRET` are each at least 16 characters with at least 10 distinct characters, are not a repeated pattern or a common word (password, changeme, 12345...), and differ from each other. There are no defaults. The SQLite file is listed in `.gitignore`; never commit it.
+Generate secrets, never invent them: people pick predictable strings (`--genkey` uses `crypto.randomBytes`; `openssl rand -hex 24` works too). As a floor, the server refuses to start unless `TOKEN` and `SECRET` are each at least 16 characters with at least 10 distinct characters, are not a repeated pattern or a common word (password, changeme, 12345...), and differ from each other. That check is only a floor: a long, mixed, hand-typed string can still be predictable. There are no defaults. The SQLite file is listed in `.gitignore`; never commit it.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -44,6 +45,8 @@ The server refuses to start unless `TOKEN` and `SECRET` are each at least 16 cha
 | `SITES` | any | Comma list of site ids to accept. |
 | `EXTRA_EVENTS` | none | Extra event names to accept besides the built-in six. |
 | `RETENTION_DAYS` | 90 | Events older than this are deleted at start and hourly. |
+| `VID_RETENTION_DAYS` | 7 | After this many days an event's visitor ids are replaced by a per-row marker, so within-day pseudonyms never persist. Visitor-level figures (visitors, funnel, use rate) only span this window; pageview, source and device counts stay exact. |
+| `ORIGINS` | any | Comma list of browser origins (hostnames) allowed to post events, checked against the `Origin` header. Filters accidents and casual spam; a determined forger can send any header, so this is not proof of genuineness. |
 | `CPC` | 0.5 | Assumed USD value of one offer click (an estimate, not income). |
 | `PORT`, `DB` | 8090, `calcpulse.db` | Port and SQLite file. Listens on 127.0.0.1 only; put HTTPS in front. |
 | `ALLOW_BOTS` | off | Keep bot and headless traffic (useful when testing). |
@@ -66,16 +69,23 @@ Ordered per visit. Each `pageview` opens a new visit for that visitor and page. 
 - The visitor hash uses the IP and user agent only in memory, salted with `SECRET` and the date.
 - Events are deleted after `RETENTION_DAYS`.
 - The server writes no access log. Your reverse proxy, CDN or host probably does and will contain IP addresses: set its retention, or turn it off for `/e`.
-- The collection endpoint `/e` is open by design (browsers post to it). It cuts off any body over 4 KB while reading, checks the event name, site id and path, and rate-limits per client address (`RATE_PER_MIN`). The limiter is in memory and per process; for real abuse protection also rate-limit at your proxy or CDN. Use HTTPS in front.
+- The collection endpoint `/e` is open by design (browsers post to it). It cuts off any body over 4 KB while reading (and rejects upfront when a too-large `Content-Length` is declared), checks the event name, site id and path, optionally checks the browser `Origin` (`ORIGINS`), and rate-limits per client address (`RATE_PER_MIN`). The limiter is in memory and per process; for real abuse protection also rate-limit at your proxy or CDN. Use HTTPS in front.
+
+## Forgery risk (read this before trusting the numbers)
+Anyone can POST made-up events to `/e`: there is no way to prove a browser event is genuine, and the allowlists, bot filter and rate limit only limit junk, they cannot prove truth. So:
+- Treat every figure as directional, never billing-grade. Revenue numbers are click counts times a payout you chose.
+- Set `SITES` and `ORIGINS` so random third parties cannot pollute your stats by accident.
+- Put rate limiting at your proxy or CDN for real abuse; the built-in limiter is per process and resets on restart.
+- Watch for outliers: a sudden spike in events from one source, path or day is a reason to investigate, not to celebrate.
 - Dashboard output is HTML-escaped and served with a strict Content-Security-Policy: `script-src 'self'` and `style-src 'self'` (the dashboard has no inline script or style blocks; only style attributes for bar widths are allowed). CSV cells starting with `=`, `+`, `-` or `@` are prefixed so spreadsheets do not run them.
 
-Test: `npm test` (50 checks: one-count-per-visit for source, device and day, weak secrets refused, event delivery incl. 500 on a failed database write, overlapping visits, completion by every call path, allowlists required, per-visit funnel, ranges, numeric strings, allowlists, bots, auth, token-not-in-URL, CSP, body size limit, rate limit, required secrets, retention, tab-switch exit logic).
+Test: `npm test` (63 checks: one-count-per-visit for source, device and day, weak secrets refused, event delivery incl. 500 on a failed database write, overlapping visits, completion by every call path, allowlists required, per-visit funnel, ranges, numeric strings, allowlists, bots, auth, token-not-in-URL, CSP, body size limit, rate limit, required secrets, retention, tab-switch exit logic, genkey secrets, ORIGINS allowlist, visitor-id erasure, Umami bridge in both script orders).
 
 ## Helper scripts
 - `preview_proxy.py`: mirrors a live site locally and swaps its Umami script for CalcPulse, so you can test without changing the site.
 - `qa_sweep.py`: drives real Chrome (remote debugging) through your calculator pages, types into the first field and reports which pages produce a result. Needs `websocket-client`.
 
 ## Status and limits
-Early (v0.6). CI runs `npm test` on every push (`.github/workflows/test.yml`); there is no headless-browser test in CI yet, only the manual `tools/qa_sweep.py`. Tested with a smoke test and a sweep of 12 calculator pages on desktop and mobile emulation. Obvious bots (bot, crawler, headless, curl and similar user agents) are dropped; set ALLOW_BOTS=1 to keep them, for example when testing with headless Chrome. Exits are undercounted on mobile browsers that kill background tabs. Revenue figures are estimates from the payout you configure.
+Early (v0.7). CI runs `npm test` on every push (`.github/workflows/test.yml`); there is no headless-browser test in CI yet, only the manual `tools/qa_sweep.py`. Tested with a smoke test and a sweep of 12 calculator pages on desktop and mobile emulation. Obvious bots (bot, crawler, headless, curl and similar user agents) are dropped; set ALLOW_BOTS=1 to keep them, for example when testing with headless Chrome. Exits are undercounted on mobile browsers that kill background tabs. Revenue figures are estimates from the payout you configure.
 
 MIT licensed.

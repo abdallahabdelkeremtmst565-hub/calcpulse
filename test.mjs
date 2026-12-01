@@ -130,5 +130,59 @@ for(const way of ['calcpulse','umami-old-name','umami-new-name']){
  check('finished calc ('+way+') is not a false exit',sent2.map(x=>x.n).includes('field_exit'),false);
  check('every event of one page load carries the same visit id',new Set(sent2.map(x=>x.i)).size,1)}
 
+// ---- genkey: fresh secrets are generated, not invented
+{const g=spawn('node',['--no-warnings','server.mjs','--genkey'],{env:{...process.env},stdio:['ignore','pipe','ignore']});
+ let out='';g.stdout.on('data',c=>out+=c);const gcode=await new Promise(r=>g.on('exit',r));
+ const tk=(out.match(/^TOKEN=([0-9a-f]{48})$/m)||[])[1],sk=(out.match(/^SECRET=([0-9a-f]{48})$/m)||[])[1];
+ check('genkey prints two distinct 48-hex secrets and exits 0',[gcode,!!tk,!!sk,tk!==sk],[0,true,true,true]);
+ const pg=await boot(8193,{TOKEN:tk,SECRET:sk});
+ check('genkey secrets are accepted at startup',(await fetch('http://127.0.0.1:8193/api/stats?site=x',{headers:{authorization:'Bearer '+tk}})).status,200);pg.kill()}
+
+// ---- ORIGINS allowlist: events from other browser origins are rejected
+{const po=await boot(8192,{...SEC,ORIGINS:'good.example,www.good.example'});
+ const postO=(origin)=>fetch('http://127.0.0.1:8192/e',{method:'POST',headers:{'user-agent':'t',...(origin?{origin}:{} )},body:JSON.stringify({s:'t',u:'/',n:'pageview'})});
+ check('allowed origin is accepted',(await postO('https://good.example')).status,204);
+ check('other origin is rejected',(await postO('https://evil.example')).status,403);
+ check('missing origin is rejected when ORIGINS is set',(await postO(null)).status,403);
+ po.kill()}
+
+// ---- VID_RETENTION_DAYS: old visitor ids are erased, fresh ones kept
+{const vdb='/tmp/cp-test-vid-'+Date.now()+'.db';
+ {const d=new DatabaseSync(vdb);d.exec('create table ev(id integer primary key,ts integer,site text,path text,name text,ref text,dev text,vid text,props text,vis text)');
+  const ins=d.prepare('insert into ev(ts,site,path,name,ref,dev,vid,vis) values(?,?,?,?,?,?,?,?)');
+  ins.run(Date.now()-5*864e5,'v','/old','pageview','x','desktop','oldvid','oldvis');
+  ins.run(Date.now()-3600e3,'v','/new','pageview','x','desktop','newvid','newvis');d.close()}
+ const pv=await boot(8191,{...SEC,RETENTION_DAYS:'90',VID_RETENTION_DAYS:'1'},vdb);
+ await sleep(300);
+ {const d=new DatabaseSync(vdb);const rows=d.prepare('select path,vid,vis from ev order by path').all();d.close();
+  const o=rows.find(x=>x.path=='/old'),n=rows.find(x=>x.path=='/new');
+  check('old visitor id erased to a per-row marker',/^erased-\d+$/.test(o.vid)&&o.vis=='',true);
+  check('fresh visitor id kept',n.vid=='newvid'&&n.vis=='newvis',true)}
+ const vst=await (await fetch('http://127.0.0.1:8191/api/stats?site=v',{headers:H})).json();
+ check('erased events still count as pageviews',vst.tot.pv,2);pv.kill()}
+
+// ---- umami bridge: both script-loading orders reach CalcPulse and Umami
+// Order A: CalcPulse first, then the real Umami script replaces window.umami.
+{const sentA=[],umA=[],LA={};const ctxA={navigator:{sendBeacon:(u,b)=>sentA.push(JSON.parse(b))},location:{pathname:'/x',hostname:'h'},innerWidth:1000,
+  document:{referrer:'',visibilityState:'visible',currentScript:{getAttribute:k=>k=='data-host'?'http://h':'s',src:'http://h/t.js'},addEventListener:(e,f)=>LA[e]=f},
+  addEventListener:(e,f)=>LA['w'+e]=f,setTimeout:()=>1,clearTimeout:()=>{},window:{}};
+ ctxA.window=ctxA;vm.createContext(ctxA);vm.runInContext(fs.readFileSync('tracker.js','utf8'),ctxA);
+ ctxA.umami={track:n=>umA.push(n)}; // real Umami loads later and replaces the stub
+ LA.wload();LA.wload(); // load handler re-bridges; a second fire must not double-wrap
+ ctxA.umami.track('calculator-result');
+ check('bridge order A (calcpulse first): event reaches calcpulse',sentA.map(x=>x.n).filter(n=>n=='calc_result').length,1);
+ check('bridge order A: event still reaches real umami',umA,['calculator-result'])}
+// Order B: the real Umami script is already on the page when CalcPulse loads.
+{const sentB=[],umB=[],LB={};const ctxB={navigator:{sendBeacon:(u,b)=>sentB.push(JSON.parse(b))},location:{pathname:'/x',hostname:'h'},innerWidth:1000,
+  document:{referrer:'',visibilityState:'visible',currentScript:{getAttribute:k=>k=='data-host'?'http://h':'s',src:'http://h/t.js'},addEventListener:(e,f)=>LB[e]=f},
+  addEventListener:(e,f)=>LB['w'+e]=f,setTimeout:()=>1,clearTimeout:()=>{},window:{}};
+ ctxB.window=ctxB;ctxB.umami={track:n=>umB.push(n)}; // Umami was here first
+ vm.createContext(ctxB);vm.runInContext(fs.readFileSync('tracker.js','utf8'),ctxB);
+ LB.wload();
+ ctxB.umami.track('calc_result');
+ check('bridge order B (umami first): event reaches calcpulse',sentB.map(x=>x.n).filter(n=>n=='calc_result').length,1);
+ check('bridge order B: event still reaches real umami',umB,['calc_result']);
+ check('bridge order B: pageview sent exactly once',sentB.map(x=>x.n).filter(n=>n=='pageview').length,1)}
+
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);
