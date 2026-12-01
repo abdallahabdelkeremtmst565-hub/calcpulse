@@ -52,6 +52,24 @@ const PROXY_SECRET = process.env.PROXY_SECRET || '';
 // Upper bound on distinct site ids when SITES is not set, so junk ids cannot grow
 // the database without limit. New ids past the cap are dropped quietly.
 const MAX_SITES = Number(process.env.MAX_SITES || 50);
+// Distinct referrer hosts accepted per site per UTC day; later new ones are stored
+// as '(other)'. Bounds what a referrer flood can add to the source table.
+const MAX_REFS = Number(process.env.MAX_REFS_PER_DAY || 200);
+const dayRefs = new Map(); // 'site|day' -> Set of refs (rebuilt from the database after a restart)
+const refKey = (site, ref) => {
+  const day = new Date().toISOString().slice(0, 10), k = site + '|' + day;
+  let set = dayRefs.get(k);
+  if (!set) {
+    for (const old of dayRefs.keys()) if (!old.endsWith('|' + day)) dayRefs.delete(old);
+    const from = Date.parse(day + 'T00:00:00Z');
+    set = new Set(db.prepare('select distinct ref from ev where site=? and ts>=?').all(site, from).map(e => e.ref));
+    dayRefs.set(k, set);
+  }
+  if (set.has(ref)) return ref;
+  if (set.size >= MAX_REFS) return '(other)';
+  set.add(ref);
+  return ref;
+};
 // Optional allowlists.
 const SITES = process.env.SITES ? new Set(process.env.SITES.split(',')) : null;           // site ids to accept
 // Browser Origins allowed to post events, matched as full normalized origins
@@ -229,7 +247,7 @@ function handleEvent(q, r) {
         }
       }
       const props = Object.keys(P).length ? JSON.stringify(P) : null;
-      row = [Date.now(), site, path, j.n, ref || '(direct)', Number(j.w) < 640 ? 'mobile' : 'desktop', vid, props, vis];
+      row = [Date.now(), site, path, j.n, refKey(site, ref || '(direct)'), Number(j.w) < 640 ? 'mobile' : 'desktop', vid, props, vis];
     } catch (e) {}
     // Invalid or filtered events get 204 (nothing to retry). A failed database
     // write gets 500 so the failure is visible and logged.
@@ -317,7 +335,7 @@ function handleStats(q, r, u) {
   const srcPV = {};
   for (const e of g("select ref, path, count(*) n from ev where site=? and name='pageview' and " + LIVE + " group by ref, path"))
     if (calcPaths.has(e.path)) srcPV[e.ref] = (srcPV[e.ref] || 0) + e.n;
-  const src = g("select ref, count(*) n, sum(name='cta_click') k from ev where site=? and name in ('pageview','calc_result','cta_click') group by ref order by n desc")
+  const src = g("select ref, count(*) n, sum(name='cta_click') k from ev where site=? and name in ('pageview','calc_result','cta_click') group by ref order by n desc limit 100")
     .map(x => {
       const pvn = srcPV[x.ref] || 0;
       return { ref: x.ref, n: srcN[x.ref] || 0, calcs: SRCV[x.ref] || 0, use: pvn ? +((SRCV[x.ref] || 0) / pvn * 100).toFixed(1) : 0, clicks: x.k };
@@ -390,6 +408,7 @@ const sendStatic = (q, r, name, type, extra = {}) => {
 
 // ---- router ---------------------------------------------------------------------------
 http.createServer((q, r) => {
+  for (const [k, v] of Object.entries(SEC_HEADERS)) r.setHeader(k, v); // every response, including 404, 429, 403
   const u = new URL(q.url, 'http://x');
   if (u.pathname == '/api/stats' || u.pathname == '/export.csv') {
     if (!authed(q)) { r.writeHead(401, { 'content-type': 'text/plain', ...SEC_HEADERS }); return r.end('token required'); }

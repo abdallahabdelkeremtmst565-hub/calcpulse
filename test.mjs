@@ -1,7 +1,9 @@
 // Tests: funnel, input ranges, auth, escaping, size limit, rate limit, secrets, retention, tracker exit logic. Run: npm test
 import {spawn} from 'node:child_process';import fs from 'node:fs';import vm from 'node:vm';import {DatabaseSync} from 'node:sqlite';
 const R=[];const check=(n,a,b)=>R.push([n,a,b]);const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const SEC={TOKEN:'7f3a9c1e5b2d8046af71c3e9',SECRET:'b81d4f6a02c97e35d1a8f64b'};
+import crypto from 'node:crypto';
+// Fresh random credentials every run: no secret literals live in the repo.
+const SEC={TOKEN:crypto.randomBytes(24).toString('hex'),SECRET:crypto.randomBytes(24).toString('hex')};
 const boot=async(port,env,db)=>{const p=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:String(port),DB:db||'/tmp/cp-test-'+port+'-'+Date.now()+'.db',...env},stdio:['ignore','ignore','ignore']});await sleep(1200);return p};
 const H={authorization:'Bearer '+SEC.TOKEN};
 
@@ -293,6 +295,26 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  check('cutoff boundary: all-time pageviews 2, windowed visitor 1 (10 s inside counts, 10 s outside does not)',[es.tot.pv,es.tot.visitors,es.pages[0].v],[2,1,1]);
  pm.kill()}
 
+// ---- security headers on every response, including 404 and 429
+{const ph=await boot(8182,{...SEC,RATE_PER_MIN:'1'});
+ const has=r=>['x-content-type-options','x-frame-options','referrer-policy','content-security-policy'].every(h=>r.headers.get(h));
+ const e1=()=>fetch('http://127.0.0.1:8182/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'t',u:'/',n:'pageview'})});
+ await e1();const lim=await e1();
+ check('429 response carries the security headers',[lim.status,has(lim)],[429,true]);
+ const nf=await fetch('http://127.0.0.1:8182/nope');
+ check('404 response carries the security headers',[nf.status,has(nf)],[404,true]);
+ check('401 response carries the security headers',has(await fetch('http://127.0.0.1:8182/api/stats?site=t')),true);
+ ph.kill()}
+
+// ---- referrer flood: 4,000 distinct referrers must neither slow the stats nor grow the source table
+{const pf=await boot(8181,{...SEC,RATE_PER_MIN:'100000',MAX_REFS_PER_DAY:'200'});
+ for(let b=0;b<40;b++)await Promise.all(Array.from({length:100},(_,k)=>fetch('http://127.0.0.1:8181/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'fl',u:'/',n:'pageview',r:'https://r'+(b*100+k)+'.example/'})})));
+ await sleep(300);
+ const t0=Date.now(),fs_=await (await fetch('http://127.0.0.1:8181/api/stats?site=fl',{headers:H})).json(),ms_=Date.now()-t0;
+ check('referrer flood: stats answers under 1.5 s with 4,000 events',ms_<1500,true);
+ check('referrer flood: all 4,000 pageviews counted, sources table capped at the top 100',[fs_.tot.pv,fs_.src.length],[4000,100]);
+ pf.kill()}
+
 // ---- v0.10: max-sites cap and the proxy secret
 {const pc=await boot(8184,{...SEC,MAX_SITES:'2'});
  const ps=(s)=>fetch('http://127.0.0.1:8184/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s,u:'/',n:'pageview'})});
@@ -301,11 +323,12 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  const cnt=async s=>(await (await fetch('http://127.0.0.1:8184/api/stats?site='+s,{headers:H})).json()).tot.pv;
  check('MAX_SITES: first two ids stored, third dropped, known id still accepted',[await cnt('a1'),await cnt('a2'),await cnt('a3')],[2,1,0]);
  pc.kill()}
-{const pp=await boot(8183,{...SEC,TRUST_PROXY:'1',PROXY_SECRET:'p7d2c9e41a8b3f60d5e2',RATE_PER_MIN:'3'});
+{const PXS=crypto.randomBytes(16).toString('hex');
+ const pp=await boot(8183,{...SEC,TRUST_PROXY:'1',PROXY_SECRET:PXS,RATE_PER_MIN:'3'});
  const pe=(ip,sec)=>fetch('http://127.0.0.1:8183/e',{method:'POST',headers:{'user-agent':'t','x-forwarded-for':ip,...(sec?{'x-proxy-secret':sec}:{})},body:JSON.stringify({s:'t',u:'/',n:'pageview'})}).then(r=>r.status);
  const direct=[];for(let i=0;i<5;i++)direct.push(await pe('9.9.9.'+i));
  check('PROXY_SECRET: a direct request cannot dodge the limiter with a spoofed X-Forwarded-For',direct,[204,204,204,429,429]);
- const via=[];for(let i=0;i<5;i++)via.push(await pe('8.8.8.'+(i<4?1:2),'p7d2c9e41a8b3f60d5e2'));
+ const via=[];for(let i=0;i<5;i++)via.push(await pe('8.8.8.'+(i<4?1:2),PXS));
  check('PROXY_SECRET: requests from the proxy are limited per forwarded address',via,[204,204,204,429,204]);
  pp.kill()}
 
