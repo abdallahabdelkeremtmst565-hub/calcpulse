@@ -259,14 +259,14 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  await sleep(300);
  const gold=await (await fetch(G+'/api/stats?site=gold',{headers:H})).json();pgold.kill();
  gold.series=gold.series.map(({d,...rest})=>rest); // dates depend on the day the test runs
- const expected={tot:{pv:7,visitors:7,uniq:7},series:[{pv:7,calcs:3}],
+ const expected={tot:{pv:7,visitors:7,uniq:7},signals:{resultsWithoutStart:0,heavyVisitors:0,heavyThreshold:100,refused:{dailyCap:0,perAddressShare:0,rateLimited:0,siteRateLimited:0,unknownSites:0,rejectedOrigins:0,writeFailures:0}},series:[{pv:7,calcs:3}],
   pages:[{path:'/calc',n:6,v:6,w:6,start:4,calcs:3,clicks:1,use:50,calc:true,rev:0.5,rpk:83.33},{path:'/other',n:1,v:1,w:1,start:0,calcs:0,clicks:0,use:0,calc:false,rev:0,rpk:0}],
   src:[{ref:'(direct)',n:1,calcs:0,use:0,clicks:1},{ref:'bing.com',n:3,calcs:0,use:0,clicks:0},{ref:'google.com',n:3,calcs:3,use:100,clicks:0}],
   dev:[{dev:'desktop',n:4,w:4,c:2},{dev:'mobile',n:3,w:3,c:1}],
   buckets:[{path:'/calc',props:'{"balance":"5000+"}',n:3}],
   fields:[{path:'/other',f:'rate',n:1}],
   f:{pv:7,start:4,res:3,cta:1},
-  ins:[{t:'good',m:'/calc earns the most from offer clicks: $0.5 estimated (all-time), $83.33 per 1,000 visitors in the last 7 day(s). Keep the offer slot here.'},{t:'warn',m:'Mobile finishes calculations 33% less than desktop. Test the calculator on a phone.'},{t:'warn',m:'Most people quit at field "rate" on /other (1 exits). Simplify or add a hint there.'}],
+  ins:[{t:'good',m:'/calc earns the most from offer clicks: $0.5 estimated (all-time), $83.33 estimated per 1,000 visitors in the last 7 day(s). Keep the offer slot here.'},{t:'warn',m:'Mobile finishes calculations 33% less than desktop. Test the calculator on a phone.'},{t:'warn',m:'Most people quit at field "rate" on /other (1 exits). Simplify or add a hint there.'}],
   cpc:0.5,idwin:7,partial:false,flood:false};
  check('golden: stats output for a fixed dataset is unchanged',gold,expected)}
 
@@ -590,6 +590,22 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  const raw=JSON.stringify(got);
  check('path redaction: no query value, name, email or id from the test inputs reaches the stats',['jane','ahmed','ORD-12345','98765','48213','a1b2c3d4e5','token','email'].filter(x=>raw.toLowerCase().includes(x.toLowerCase())),[]);
  pn.kill()}
+
+// ---- v0.17: suspicious-event signals in the stats payload
+{const ps=await boot(8153,{...SEC,TRUST_PROXY:'1',PROXY_SECRET:GPX,SUSPECT_EVENTS_PER_VISITOR:'5',MAX_EVENTS_PER_SITE_DAY:'12',IP_SHARE_PCT:'100',RATE_PER_MIN:'1000'});
+ const es=(ip,u,n)=>fetch('http://127.0.0.1:8153/e',{method:'POST',headers:{...PX,'x-forwarded-for':ip,'user-agent':'t'},body:JSON.stringify({s:'sg',w:1200,u,n,i:'s'+Math.random().toString(16).slice(2,10)})});
+ for(const u of ['/p1','/p2','/p3'])await es('1.1.1.1',u,'calc_result'); // results with no calc_start: odd
+ for(let k=0;k<8;k++)await es('2.2.2.2','/h','pageview'); // one visitor, 8 events, threshold 5
+ for(let k=0;k<3;k++)await es('3.3.3.3','/h','pageview'); // 1 stored, 2 refused by the daily cap of 12
+ await sleep(300);
+ const sj=await (await fetch('http://127.0.0.1:8153/api/stats?site=sg',{headers:H})).json();
+ check('signals: results without a start, heavy visitors and refused events are reported',[sj.signals.resultsWithoutStart,sj.signals.heavyVisitors,sj.signals.heavyThreshold,sj.signals.refused.dailyCap],[3,1,5,2]);
+ ps.kill()}
+
+{const dbn='/tmp/cp-test-bootnum-'+Date.now()+'.db';
+ const pn=spawnSync('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:'8152',DB:dbn,BOOT_LOCK_WAIT_S:'abc',BUSY_TIMEOUT_MS:'-5',...SEC},encoding:'utf8',timeout:2500,killSignal:'SIGKILL'});
+ check('invalid BOOT_LOCK_WAIT_S / BUSY_TIMEOUT_MS fall back to defaults with a warning',[/BOOT_LOCK_WAIT_S="abc" is not a number/.test(pn.stderr),/BUSY_TIMEOUT_MS="-5" is not a number/.test(pn.stderr)],[true,true]);}
+check('dashboard script compiles (dash.js, tracker.js)',(()=>{try{new vm.Script(fs.readFileSync('dash.js','utf8'));new vm.Script(fs.readFileSync('tracker.js','utf8'));return true}catch(e){return String(e)}})(),true);
 
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);

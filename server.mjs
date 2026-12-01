@@ -153,10 +153,19 @@ if (weak(TOKEN) || weak(SECRET) || TOKEN === SECRET) {
 
 // ---- database ------------------------------------------------------------------
 const db = new DatabaseSync(process.env.DB || 'calcpulse.db');
+// A number from the environment: anything that is not a finite number >= 0 falls back with a warning.
+const numEnv = (name, dflt) => {
+  const v = process.env[name];
+  if (v === undefined || v === '') return dflt;
+  const n = Number(v);
+  if (Number.isFinite(n) && n >= 0) return n;
+  console.error('Warning: ' + name + '="' + v + '" is not a number >= 0; using ' + dflt + '.');
+  return dflt;
+};
 // At start-up nothing is being served yet, so the database may be waited for (BOOT_LOCK_WAIT_S,
 // default 10 s) while another process holds it; after that the server stops with a clear message.
 try {
-db.exec('pragma busy_timeout = ' + Math.round(Number(process.env.BOOT_LOCK_WAIT_S ?? 10) * 1000));
+db.exec('pragma busy_timeout = ' + Math.round(numEnv('BOOT_LOCK_WAIT_S', 10) * 1000));
 db.exec(`create table if not exists ev(
   id integer primary key, ts integer, site text, path text, name text,
   ref text, dev text, vid text, props text);
@@ -169,7 +178,7 @@ try { db.exec('alter table ev add column vis text') } catch (e) { if (/locked|bu
   console.error('Cannot start: the database ' + (process.env.DB || 'calcpulse.db') + ' could not be opened for writing (' + (e.message || e) + '). Another process (a backup, a shell, a second CalcPulse) may be holding it; stop that and start again.');
   process.exit(1);
 }
-db.exec('pragma busy_timeout = ' + Number(process.env.BUSY_TIMEOUT_MS ?? 100)); // short wait for transient locks while serving; the event loop is blocked meanwhile, so keep it small
+db.exec('pragma busy_timeout = ' + Math.round(numEnv('BUSY_TIMEOUT_MS', 100))); // short wait for transient locks while serving; the event loop is blocked meanwhile, so keep it small
 
 const purgeOld = () => db.prepare('delete from ev where ts < ?').run(Date.now() - RETENTION_DAYS * 864e5);
 // Identifier erasure: replace the daily visitor hash and visit hash of old events
@@ -653,7 +662,7 @@ function handleStats(q, r, u) {
   const ins = [];
   const wp = pages.filter(p => p.n >= 30 && p.w > 0 && p.calc); // windowed rates need windowed visits
   const bestRev = [...pages].sort((a, b) => b.rev - a.rev)[0];
-  if (bestRev && bestRev.rev > 0) ins.push({ t: 'good', m: `${bestRev.path} earns the most from offer clicks: $${bestRev.rev} estimated (all-time), $${bestRev.rpk} per 1,000 visitors in the last ${VID_RETENTION_DAYS} day(s). Keep the offer slot here.` });
+  if (bestRev && bestRev.rev > 0) ins.push({ t: 'good', m: `${bestRev.path} earns the most from offer clicks: $${bestRev.rev} estimated (all-time), $${bestRev.rpk} estimated per 1,000 visitors in the last ${VID_RETENTION_DAYS} day(s). Keep the offer slot here.` });
   const worst = [...wp].sort((a, b) => a.use - b.use)[0];
   if (worst) ins.push({ t: 'warn', m: `${worst.path}: only ${worst.use}% of visitors finish a calculation. Check the form above the fold.` });
   const startDrop = [...wp].sort((a, b) => ((b.start - b.calcs) / Math.max(b.start, 1)) - ((a.start - a.calcs) / Math.max(a.start, 1)))[0];
@@ -673,7 +682,15 @@ function handleStats(q, r, u) {
   }
   if (fields.length) ins.push({ t: 'warn', m: `Most people quit at field "${fields[0].f}" on ${fields[0].path} (${fields[0].n} exits). Simplify or add a hint there.` });
 
-  const body = JSON.stringify({ tot, series, pages, src, dev, buckets, fields, f, ins, cpc: CPC, idwin: VID_RETENTION_DAYS, partial, flood: Date.now() - floodAt < 36e5 });
+  // Signals of forged or odd events (inside the visitor-id window), plus what the intake refused since the server started.
+  const heavy = Number(process.env.SUSPECT_EVENTS_PER_VISITOR || 100);
+  const signals = {
+    resultsWithoutStart: g("select coalesce(sum(r), 0) n from (select sum(name='calc_result') r, sum(name='calc_start') st from ev where site=? and " + LIVE + " group by vid, path having st = 0 and r > 0)")[0].n,
+    heavyVisitors: g("select count(*) n from (select vid from ev where site=? and " + LIVE + " group by vid having count(*) > " + heavy + ")")[0].n,
+    heavyThreshold: heavy,
+    refused: { dailyCap: C.dropped, perAddressShare: C.ipCapped, rateLimited: C.limited, siteRateLimited: C.siteLimited, unknownSites: C.rejectedSites, rejectedOrigins: C.rejectedOrigins, writeFailures: C.failFast },
+  };
+  const body = JSON.stringify({ tot, signals, series, pages, src, dev, buckets, fields, f, ins, cpc: CPC, idwin: VID_RETENTION_DAYS, partial, flood: Date.now() - floodAt < 36e5 });
   const ms = Date.now() - t0;
   C.maxStatsMs = Math.max(C.maxStatsMs, ms);
   if (ms > 1000) { C.slowStats++; console.error('slow /api/stats for site ' + s + ': ' + ms + ' ms'); }
@@ -781,7 +798,7 @@ http.createServer((q, r) => {
   if (u.pathname == '/api/health') {
     let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return r.end(JSON.stringify({ ok: true, version: '0.16.1', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
+    return r.end(JSON.stringify({ ok: true, version: '0.16.2', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
   }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);
