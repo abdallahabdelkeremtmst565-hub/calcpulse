@@ -84,6 +84,7 @@ Test: `npm test` (63 checks: one-count-per-visit for source, device and day, wea
 ## Helper scripts
 - `preview_proxy.py`: mirrors a live site locally and swaps its Umami script for CalcPulse, so you can test without changing the site.
 - `qa_sweep.py`: drives real Chrome (remote debugging) through your calculator pages, types into the first field and reports which pages produce a result. Needs `websocket-client`.
+- `bridge_test.sh`: loads the tracker and the real Umami script in headless Chrome in both script orders and shows the events the server received; both orders must deliver pageview, calc_start and calc_result.
 
 ## Status and limits
 Early (v0.7). CI runs `npm test` on every push (`.github/workflows/test.yml`); there is no headless-browser test in CI yet, only the manual `tools/qa_sweep.py`. Tested with a smoke test and a sweep of 12 calculator pages on desktop and mobile emulation. Obvious bots (bot, crawler, headless, curl and similar user agents) are dropped; set ALLOW_BOTS=1 to keep them, for example when testing with headless Chrome. Exits are undercounted on mobile browsers that kill background tabs. Revenue figures are estimates from the payout you configure.
