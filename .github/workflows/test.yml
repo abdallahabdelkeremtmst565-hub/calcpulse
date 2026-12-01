@@ -9,3 +9,5 @@ jobs:
         with:
           node-version: 24
       - run: npm test
+      - name: Umami bridge in real Chrome (both script orders and late replacement)
+        run: sh bridge_test.sh

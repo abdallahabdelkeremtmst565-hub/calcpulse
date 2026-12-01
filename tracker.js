@@ -28,25 +28,43 @@
   window.calcpulse = function (n, p) { send(n, p); };
 
   // Umami bridge: sites already calling umami.track(...) send the same events to
-  // CalcPulse. Both script orders work:
-  //  - CalcPulse first: window.umami becomes our bridge; if the real Umami script
-  //    loads later and replaces window.umami, the load handler below re-bridges it.
+  // CalcPulse. Both script orders work, including a late replacement:
+  //  - CalcPulse first: window.umami is our bridge. The real Umami v2 script only
+  //    assigns window.umami when it is missing, so it keeps ours.
   //  - Umami first: we wrap its track so every call reaches Umami AND CalcPulse.
-  // __cp marks our own function so re-bridging never wraps it around itself.
-  function bridge() {
-    var u = window.umami || (window.umami = {});
-    if (u.track && u.track.__cp) return; // already bridged
+  //  - Late replacement (any script that assigns window.umami later): a property
+  //    setter bridges the new object the moment it is assigned, so no event can
+  //    fall between replacement and re-bridging. Where defineProperty is not
+  //    allowed on window, we re-bridge on load and after 250 ms / 1 s / 3 s; an
+  //    event in that small gap still reaches Umami but can miss CalcPulse.
+  // __cp marks our own function so bridging never wraps it around itself.
+  var uobj = window.umami; // a real Umami that loaded first, or undefined
+  function bridgeInto(u) {
+    if (!u) u = {};
+    if (u.track && u.track.__cp) return u; // already bridged
     var prev = typeof u.track === 'function' ? u.track : null;
     var t = function (n, p) {
       if (typeof n === 'string') send(LEGACY[n] || n, p);
       if (prev) return prev.apply(this, arguments);
     };
     t.__cp = true;
-    t.__cpPrev = prev;
     u.track = t;
+    return u;
   }
+  function bridge() { uobj = bridgeInto(window.umami); window.umami = uobj; }
+  var accessor = false;
+  try {
+    Object.defineProperty(window, 'umami', {
+      configurable: true,
+      enumerable: true,
+      get: function () { return uobj; },
+      set: function (v) { uobj = bridgeInto(v); },
+    });
+    accessor = true;
+  } catch (e) {}
   bridge();
   window.addEventListener('load', bridge);
+  if (!accessor) for (var ms of [250, 1000, 3000]) setTimeout(bridge, ms);
 
   send('pageview');
 

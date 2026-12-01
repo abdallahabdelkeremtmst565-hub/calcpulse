@@ -138,13 +138,27 @@ for(const way of ['calcpulse','umami-old-name','umami-new-name']){
  const pg=await boot(8193,{TOKEN:tk,SECRET:sk});
  check('genkey secrets are accepted at startup',(await fetch('http://127.0.0.1:8193/api/stats?site=x',{headers:{authorization:'Bearer '+tk}})).status,200);pg.kill()}
 
-// ---- ORIGINS allowlist: events from other browser origins are rejected
-{const po=await boot(8192,{...SEC,ORIGINS:'good.example,www.good.example'});
+// ---- ORIGINS allowlist: full normalized origins (scheme+host+port), edge cases
+{const po=await boot(8192,{...SEC,ORIGINS:'https://good.example,http://alt.example:8080'});
  const postO=(origin)=>fetch('http://127.0.0.1:8192/e',{method:'POST',headers:{'user-agent':'t',...(origin?{origin}:{} )},body:JSON.stringify({s:'t',u:'/',n:'pageview'})});
- check('allowed origin is accepted',(await postO('https://good.example')).status,204);
+ check('exact allowed origin is accepted',(await postO('https://good.example')).status,204);
+ check('default port normalizes away',(await postO('https://good.example:443')).status,204);
+ check('uppercase scheme/host normalizes',(await postO('HTTPS://GOOD.EXAMPLE')).status,204);
+ check('different scheme is rejected',(await postO('http://good.example')).status,403);
+ check('different port is rejected',(await postO('https://good.example:8443')).status,403);
+ check('allowed origin with explicit port is accepted',(await postO('http://alt.example:8080')).status,204);
+ check('same origin without its port is rejected',(await postO('http://alt.example')).status,403);
  check('other origin is rejected',(await postO('https://evil.example')).status,403);
  check('missing origin is rejected when ORIGINS is set',(await postO(null)).status,403);
- po.kill()}
+ check('unparseable origin is rejected',(await postO('not a url')).status,403);
+ po.kill();
+ const pb=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:'8190',DB:'/tmp/cp-test-badorigin.db',...SEC,ORIGINS:'https://good.example,::bad::'},stdio:'ignore'});
+ check('a bad ORIGINS entry refuses to start',await new Promise(r=>pb.on('exit',r)),1)}
+
+// ---- VID_RETENTION_DAYS validation: bad values fall back, over-long values cap
+for(const v of ['abc','-3','500']){
+ const pv=await boot(8189,{...SEC,RETENTION_DAYS:'30',VID_RETENTION_DAYS:v},'/tmp/cp-test-vidval-'+v.replace(/\W/g,'')+'.db');
+ check('server accepts and normalizes VID_RETENTION_DAYS='+v,(await fetch('http://127.0.0.1:8189/api/stats?site=x',{headers:H})).status,200);pv.kill()}
 
 // ---- VID_RETENTION_DAYS: old visitor ids are erased, fresh ones kept
 {const vdb='/tmp/cp-test-vid-'+Date.now()+'.db';
@@ -159,30 +173,71 @@ for(const way of ['calcpulse','umami-old-name','umami-new-name']){
   check('old visitor id erased to a per-row marker',/^erased-\d+$/.test(o.vid)&&o.vis=='',true);
   check('fresh visitor id kept',n.vid=='newvid'&&n.vis=='newvis',true)}
  const vst=await (await fetch('http://127.0.0.1:8191/api/stats?site=v',{headers:H})).json();
- check('erased events still count as pageviews',vst.tot.pv,2);pv.kill()}
+ check('erased events still count as pageviews',vst.tot.pv,2);
+ check('erased rows never inflate visitor counts',vst.tot.visitors,1);
+ check('erased rows are out of the funnel and page visitor counts',[vst.f.pv,vst.pages.find(x=>x.path=='/old').v,vst.pages.find(x=>x.path=='/new').v],[1,0,1]);
+ check('stats payload carries the identifier window',vst.idwin,1);
+ pv.kill()}
 
 // ---- umami bridge: both script-loading orders reach CalcPulse and Umami
-// Order A: CalcPulse first, then the real Umami script replaces window.umami.
-{const sentA=[],umA=[],LA={};const ctxA={navigator:{sendBeacon:(u,b)=>sentA.push(JSON.parse(b))},location:{pathname:'/x',hostname:'h'},innerWidth:1000,
-  document:{referrer:'',visibilityState:'visible',currentScript:{getAttribute:k=>k=='data-host'?'http://h':'s',src:'http://h/t.js'},addEventListener:(e,f)=>LA[e]=f},
-  addEventListener:(e,f)=>LA['w'+e]=f,setTimeout:()=>1,clearTimeout:()=>{},window:{}};
- ctxA.window=ctxA;vm.createContext(ctxA);vm.runInContext(fs.readFileSync('tracker.js','utf8'),ctxA);
- ctxA.umami={track:n=>umA.push(n)}; // real Umami loads later and replaces the stub
- LA.wload();LA.wload(); // load handler re-bridges; a second fire must not double-wrap
- ctxA.umami.track('calculator-result');
- check('bridge order A (calcpulse first): event reaches calcpulse',sentA.map(x=>x.n).filter(n=>n=='calc_result').length,1);
- check('bridge order A: event still reaches real umami',umA,['calculator-result'])}
+const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBeacon:(u,b)=>sent.push(JSON.parse(b))},location:{pathname:'/x',hostname:'h'},innerWidth:1000,
+  document:{referrer:'',visibilityState:'visible',currentScript:{getAttribute:k=>k=='data-host'?'http://h':'s',src:'http://h/t.js'},addEventListener:(e,f)=>L[e]=f},
+  addEventListener:(e,f)=>L['w'+e]=f,setTimeout:(f,ms)=>{timers.push([f,ms]);return timers.length},clearTimeout(){},window:{},...extra};
+ ctx.window=ctx;vm.createContext(ctx);vm.runInContext(fs.readFileSync('tracker.js','utf8'),ctx);return {ctx,L,timers}};
+// Order A: CalcPulse first, then a script assigns window.umami later (late or not).
+{const sentA=[],umA=[];const {ctx}=mkctx(sentA);
+ ctx.umami={track:n=>umA.push(n)}; // late assignment: the setter bridges it at once
+ ctx.umami.track('calculator-result');
+ check('bridge order A (calcpulse first, late replacement): event reaches calcpulse',sentA.map(x=>x.n).filter(n=>n=='calc_result').length,1);
+ check('bridge order A: event still reaches the real umami',umA.slice(),['calculator-result']);
+ ctx.umami.track('calc_result'); // re-bridge must never double-wrap
+ check('bridge order A: no double delivery after repeated calls',sentA.map(x=>x.n).filter(n=>n=='calc_result').length,2)}
 // Order B: the real Umami script is already on the page when CalcPulse loads.
-{const sentB=[],umB=[],LB={};const ctxB={navigator:{sendBeacon:(u,b)=>sentB.push(JSON.parse(b))},location:{pathname:'/x',hostname:'h'},innerWidth:1000,
-  document:{referrer:'',visibilityState:'visible',currentScript:{getAttribute:k=>k=='data-host'?'http://h':'s',src:'http://h/t.js'},addEventListener:(e,f)=>LB[e]=f},
-  addEventListener:(e,f)=>LB['w'+e]=f,setTimeout:()=>1,clearTimeout:()=>{},window:{}};
- ctxB.window=ctxB;ctxB.umami={track:n=>umB.push(n)}; // Umami was here first
- vm.createContext(ctxB);vm.runInContext(fs.readFileSync('tracker.js','utf8'),ctxB);
- LB.wload();
- ctxB.umami.track('calc_result');
+{const sentB=[],umB=[];const {ctx}=mkctx(sentB,{umami:{track:n=>umB.push(n)}}); // Umami was here first
+ ctx.umami.track('calc_result');
  check('bridge order B (umami first): event reaches calcpulse',sentB.map(x=>x.n).filter(n=>n=='calc_result').length,1);
  check('bridge order B: event still reaches real umami',umB,['calc_result']);
  check('bridge order B: pageview sent exactly once',sentB.map(x=>x.n).filter(n=>n=='pageview').length,1)}
+// Fallback path: defineProperty refused on window; re-bridge on load + timed retries.
+{const sentF=[],umF=[];const {ctx,L,timers}=mkctx(sentF,{Object:{defineProperty(){throw new Error('frozen')},entries:Object.entries}});
+ check('fallback installs a plain bridge first',typeof ctx.umami.track=='function'&&!!ctx.umami.track.__cp,true);
+ ctx.umami={track:n=>umF.push(n)}; // a late script replaces it with no setter to catch it
+ ctx.umami.track('in-the-gap');
+ check('fallback gap: event before re-bridging misses calcpulse but reaches umami',[sentF.some(x=>x.n=='in-the-gap'),umF.slice()],[false,['in-the-gap']]);
+ L.wload(); // window load re-bridges
+ ctx.umami.track('calculator-result');
+ check('fallback: after load, events reach both again',[sentF.filter(x=>x.n=='calc_result').length,umF.length],[1,2]);
+ ctx.umami={track:n=>umF.push(n)}; // another late replacement after load
+ timers.forEach(t=>t&&t[0]()); // timed retries re-bridge
+ ctx.umami.track('calc_result');
+ check('fallback: timed re-bridge catches post-load replacement',[sentF.filter(x=>x.n=='calc_result').length,umF.length],[2,3])}
+
+// ---- golden differential test: the exact stats output for a fixed dataset must
+// never change unnoticed (guards the v0.7 readable rewrite and any future refactor).
+{const pgold=await boot(8188,{...SEC,CPC:'0.5',TRUST_PROXY:'1',RATE_PER_MIN:'5000',FIELDS:'rate,amount',OFFERS:'card-a'});
+ const G='http://127.0.0.1:8188';
+ const gpost=(b,ip,w=1200)=>fetch(G+'/e',{method:'POST',headers:{'x-forwarded-for':ip,'user-agent':'t'},body:JSON.stringify({s:'gold',w,...b})});
+ const refs=['https://google.com/','https://google.com/','https://google.com/','https://bing.com/','https://bing.com/','https://bing.com/'];
+ for(let i=0;i<6;i++){const ip='10.0.0.'+(i+1),w=i%2?500:1200;
+  await gpost({u:'/calc',n:'pageview',r:refs[i]},ip,w);
+  if(i<4)await gpost({u:'/calc',n:'calc_start'},ip,w);
+  if(i<3)await gpost({u:'/calc',n:'calc_result',p:{balance:5200}},ip,w);
+  if(i==0)await gpost({u:'/calc',n:'cta_click',p:{offer:'card-a'}},ip,w)}
+ await gpost({u:'/other',n:'pageview'},'10.0.0.9');
+ await gpost({u:'/other',n:'field_exit',p:{field:'rate'}},'10.0.0.9');
+ await sleep(300);
+ const gold=await (await fetch(G+'/api/stats?site=gold',{headers:H})).json();pgold.kill();
+ gold.series=gold.series.map(({d,...rest})=>rest); // dates depend on the day the test runs
+ const expected={tot:{pv:7,visitors:7},series:[{pv:7,calcs:3}],
+  pages:[{path:'/calc',n:6,v:6,start:4,calcs:3,clicks:1,use:50,calc:true,rev:0.5,rpk:83.33},{path:'/other',n:1,v:1,start:0,calcs:0,clicks:0,use:0,calc:false,rev:0,rpk:0}],
+  src:[{ref:'(direct)',n:1,calcs:0,use:0,clicks:1},{ref:'google.com',n:3,calcs:3,use:100,clicks:0},{ref:'bing.com',n:3,calcs:0,use:0,clicks:0}],
+  dev:[{dev:'desktop',n:4,c:2},{dev:'mobile',n:3,c:1}],
+  buckets:[{path:'/calc',props:'{"balance":"5000+"}',n:3}],
+  fields:[{path:'/other',f:'rate',n:1}],
+  f:{pv:7,start:4,res:3,cta:1},
+  ins:[{t:'good',m:'/calc earns the most from offer clicks: $0.5 (83.33 per 1,000 visitors). Keep the offer slot here.'},{t:'warn',m:'Mobile finishes calculations 50% less than desktop. Test the calculator on a phone.'},{t:'warn',m:'Most people quit at field "rate" on /other (1 exits). Simplify or add a hint there.'}],
+  cpc:0.5,idwin:7};
+ check('golden: stats output for a fixed dataset is unchanged',gold,expected)}
 
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);

@@ -17,7 +17,7 @@ All screenshots use simulated demo data (the dashboard shows a "DEMO DATA" banne
 
 ## What it takes from other tools (all open source, credited)
 - GoatCounter: tiny footprint, no cookies, one process.
-- Umami: custom events with properties. CalcPulse answers the `umami.track(name, data)` API, so a site that already calls Umami works unchanged.
+- Umami: custom events with properties. CalcPulse answers the `umami.track(name, data)` API, so a site that already calls Umami works unchanged. The bridge works in every load order: CalcPulse first (the real Umami v2 keeps an existing `window.umami`, so ours stays and forwards), Umami first (we wrap its `track`, so calls reach both), and a late replacement of `window.umami` (a property setter bridges the new object the moment it is assigned; where `defineProperty` is not allowed on `window`, we re-bridge on load and at 250 ms / 1 s / 3 s, and an event in that small gap reaches Umami but can miss CalcPulse).
 - Plausible: visitor id is a daily-rotating salted hash, never stored raw. No IP or user agent is saved.
 
 ## What it adds
@@ -45,8 +45,8 @@ Generate secrets, never invent them: people pick predictable strings (`--genkey`
 | `SITES` | any | Comma list of site ids to accept. |
 | `EXTRA_EVENTS` | none | Extra event names to accept besides the built-in six. |
 | `RETENTION_DAYS` | 90 | Events older than this are deleted at start and hourly. |
-| `VID_RETENTION_DAYS` | 7 | After this many days an event's visitor ids are replaced by a per-row marker, so within-day pseudonyms never persist. Visitor-level figures (visitors, funnel, use rate) only span this window; pageview, source and device counts stay exact. |
-| `ORIGINS` | any | Comma list of browser origins (hostnames) allowed to post events, checked against the `Origin` header. Filters accidents and casual spam; a determined forger can send any header, so this is not proof of genuineness. |
+| `VID_RETENTION_DAYS` | 7 | After this many days an event's visitor ids are replaced by a per-row marker, so within-day pseudonyms never persist. This is a logical replacement in the live database, not physical erasure: freed SQLite pages and backups can still hold old hashes until you run `VACUUM` (or delete the file) and backups rotate. Visitor-level figures (visitors, funnel, use rate) count only events inside this window and never the erased markers; pageview, source and device counts stay exact and all-time. Bad values fall back to 7; values over `RETENTION_DAYS` are capped. |
+| `ORIGINS` | any | Comma list of browser origins allowed to post events, matched as full normalized origins (`scheme://host[:port]`, default ports dropped, case-insensitive): `https://a.example`, `http://a.example` and `https://a.example:8443` are three different origins. A bad entry refuses startup. Checked against the `Origin` header: filters accidents and casual spam; a determined forger can send any header, so this is not proof of genuineness. |
 | `CPC` | 0.5 | Assumed USD value of one offer click (an estimate, not income). |
 | `PORT`, `DB` | 8090, `calcpulse.db` | Port and SQLite file. Listens on 127.0.0.1 only; put HTTPS in front. |
 | `ALLOW_BOTS` | off | Keep bot and headless traffic (useful when testing). |
@@ -79,14 +79,14 @@ Anyone can POST made-up events to `/e`: there is no way to prove a browser event
 - Watch for outliers: a sudden spike in events from one source, path or day is a reason to investigate, not to celebrate.
 - Dashboard output is HTML-escaped and served with a strict Content-Security-Policy: `script-src 'self'` and `style-src 'self'` (the dashboard has no inline script or style blocks; only style attributes for bar widths are allowed). CSV cells starting with `=`, `+`, `-` or `@` are prefixed so spreadsheets do not run them.
 
-Test: `npm test` (63 checks: one-count-per-visit for source, device and day, weak secrets refused, event delivery incl. 500 on a failed database write, overlapping visits, completion by every call path, allowlists required, per-visit funnel, ranges, numeric strings, allowlists, bots, auth, token-not-in-URL, CSP, body size limit, rate limit, required secrets, retention, tab-switch exit logic, genkey secrets, ORIGINS allowlist, visitor-id erasure, Umami bridge in both script orders).
+Test: `npm test` (83 checks: one-count-per-visit for source, device and day, weak secrets refused, event delivery incl. 500 on a failed database write, overlapping visits, completion by every call path, allowlists required, per-visit funnel, ranges, numeric strings, allowlists, bots, auth, token-not-in-URL, CSP, body size limit, rate limit, required secrets, retention, tab-switch exit logic, genkey secrets, ORIGINS allowlist, visitor-id erasure, Umami bridge in every load order incl. late replacement, golden differential output, ORIGINS edge cases). CI also runs `bridge_test.sh`: real headless Chrome delivers events with the actual Umami script in both script orders and after a late replacement of `window.umami` (`.github/workflows/test.yml`).
 
 ## Helper scripts
 - `preview_proxy.py`: mirrors a live site locally and swaps its Umami script for CalcPulse, so you can test without changing the site.
 - `qa_sweep.py`: drives real Chrome (remote debugging) through your calculator pages, types into the first field and reports which pages produce a result. Needs `websocket-client`.
-- `bridge_test.sh`: loads the tracker and the real Umami script in headless Chrome in both script orders and shows the events the server received; both orders must deliver pageview, calc_start and calc_result.
+- `bridge_test.sh`: loads the tracker and the real Umami script in headless Chrome in both script orders and after a late replacement of `window.umami`; fails the build unless every page delivers pageview, calc_start and calc_result. Runs in CI on every push.
 
 ## Status and limits
-Early (v0.7). CI runs `npm test` on every push (`.github/workflows/test.yml`); there is no headless-browser test in CI yet, only the manual `tools/qa_sweep.py`. Tested with a smoke test and a sweep of 12 calculator pages on desktop and mobile emulation. Obvious bots (bot, crawler, headless, curl and similar user agents) are dropped; set ALLOW_BOTS=1 to keep them, for example when testing with headless Chrome. Exits are undercounted on mobile browsers that kill background tabs. Revenue figures are estimates from the payout you configure.
+Early (v0.8). CI runs `npm test` and the real-Chrome bridge test on every push (`.github/workflows/test.yml`). Tested with a smoke test and a sweep of 12 calculator pages on desktop and mobile emulation. Obvious bots (bot, crawler, headless, curl and similar user agents) are dropped; set ALLOW_BOTS=1 to keep them, for example when testing with headless Chrome. Exits are undercounted on mobile browsers that kill background tabs. Revenue figures are estimates from the payout you configure.
 
 MIT licensed.

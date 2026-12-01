@@ -29,19 +29,29 @@ const CPC = Number(process.env.CPC || 0.5);   // assumed value of one offer clic
 const PORT = Number(process.env.PORT || 8090);
 const RATE = Number(process.env.RATE_PER_MIN || 120); // events per client address per minute
 const MAXBODY = 4096;                          // bytes; larger event bodies are cut off
-const RETENTION_DAYS = Number(process.env.RETENTION_DAYS || 90);
-// After this many days an event's visitor ids are erased (see eraseOldIds below),
-// so within-day pseudonyms never persist long. Visitor-level figures (visitors,
-// funnel, use rate) only span this window; pageview/source/device counts stay exact.
-const VID_RETENTION_DAYS = Number(process.env.VID_RETENTION_DAYS || 7);
+let RETENTION_DAYS = Number(process.env.RETENTION_DAYS || 90);
+if (!Number.isFinite(RETENTION_DAYS) || RETENTION_DAYS < 1) { console.error('RETENTION_DAYS must be a positive number of days; using 90.'); RETENTION_DAYS = 90; }
+// After this many days an event's visitor ids are logically erased (see eraseOldIds
+// below), so within-day pseudonyms never persist long. Visitor-level figures
+// (visitors, funnel, use rate) only count events inside this window and never the
+// erased markers; pageview/source/device counts stay exact and all-time.
+let VID_RETENTION_DAYS = Number(process.env.VID_RETENTION_DAYS || 7);
+if (!Number.isFinite(VID_RETENTION_DAYS) || VID_RETENTION_DAYS < 0) { console.error('VID_RETENTION_DAYS must be a non-negative number of days; using 7.'); VID_RETENTION_DAYS = 7; }
+if (VID_RETENTION_DAYS > RETENTION_DAYS) { console.error('VID_RETENTION_DAYS is longer than RETENTION_DAYS; capped at ' + RETENTION_DAYS + '.'); VID_RETENTION_DAYS = RETENTION_DAYS; }
 // Only behind a proxy that sets X-Forwarded-For itself. Otherwise the socket
 // address is used and the header is ignored.
 const TRUST_PROXY = process.env.TRUST_PROXY == '1';
 // Optional allowlists.
 const SITES = process.env.SITES ? new Set(process.env.SITES.split(',')) : null;           // site ids to accept
-// Browser Origins allowed to post events. Forged events can carry any Origin
-// header, so this filters accidents and casual spam, not a determined attacker.
-const ORIGINS = process.env.ORIGINS ? new Set(process.env.ORIGINS.split(',')) : null;
+// Browser Origins allowed to post events, matched as full normalized origins
+// (scheme://host[:port], default ports dropped): https://a.example and
+// http://a.example are different, and https://a.example:8443 is different again.
+// Forged events can carry any Origin header, so this filters accidents and
+// casual spam, not a determined attacker.
+const normOrigin = s => { const u = new URL(s.includes('://') ? s : 'https://' + s); return u.protocol + '//' + u.host; };
+const ORIGINS = process.env.ORIGINS ? new Set(process.env.ORIGINS.split(',').map(x => {
+  try { return normOrigin(x.trim()); } catch { console.error('Bad ORIGINS entry (want scheme://host[:port]): ' + x); process.exit(1); }
+})) : null;
 const NAMES = new Set(['pageview', 'calc_start', 'calc_result', 'cta_click', 'field_exit', 'tile_click',
   ...(process.env.EXTRA_EVENTS || '').split(',').filter(Boolean)]);
 
@@ -68,9 +78,12 @@ try { db.exec('alter table ev add column vis text') } catch {} // visit id hash,
 const purgeOld = () => db.prepare('delete from ev where ts < ?').run(Date.now() - RETENTION_DAYS * 864e5);
 // Identifier erasure: replace the daily visitor hash and visit hash of old events
 // with a per-row marker, so nothing pseudonymous persists past VID_RETENTION_DAYS.
-// The marker is unique per row, which keeps old pageview/source/device counts exact
-// but detaches old events from each other: funnel and visitor figures for days
-// older than the window degrade to pageview level. That trade is deliberate.
+// This is a logical replacement inside the live database, not physical erasure:
+// freed SQLite pages and any backups may still hold the old hashes until the file
+// is vacuumed or the backups rotate out. For physical removal run VACUUM (or delete
+// the database file) after the markers are written. Erased rows never join visitor
+// or funnel figures (they would inflate them); counts of pageviews, sources and
+// devices still include them. That trade is deliberate.
 const eraseOldIds = () => db.prepare(
   "update ev set vid = 'erased-' || id, vis = '' where ts < ? and vid not like 'erased-%'"
 ).run(Date.now() - VID_RETENTION_DAYS * 864e5);
@@ -144,9 +157,9 @@ function handleEvent(q, r) {
   const ip = clientIp(q);
   if (limited(ip)) { r.writeHead(429, { 'retry-after': '60' }); return r.end(); }
   if (ORIGINS) {
-    let host = '';
-    try { host = new URL(q.headers.origin || '').hostname } catch {}
-    if (!ORIGINS.has(host)) { r.writeHead(403); return r.end(); }
+    let o = '';
+    try { o = normOrigin(String(q.headers.origin || '')) } catch {}
+    if (!ORIGINS.has(o)) { r.writeHead(403); return r.end(); }
   }
   // Fast reject before reading when the client declares a too-large body.
   if (Number(q.headers['content-length'] || 0) > MAXBODY) { r.writeHead(413, { connection: 'close' }); return r.end(); }
@@ -213,10 +226,13 @@ function handleStats(q, r, u) {
   const s = u.searchParams.get('site') || '';
   const g = (sql, ...a) => db.prepare(sql).all(s, ...a);
   const day = 864e5;
-  const tot = g("select count(*) pv, count(distinct vid) visitors from ev where site=? and name='pageview'")[0];
+  // Visitor-level figures count only rows whose identifiers are still inside the
+  // retention window; erased markers are excluded so old traffic cannot inflate them.
+  const LIVE = "vid not like 'erased-%'";
+  const tot = g("select count(*) pv, count(distinct case when " + LIVE + " then vid end) visitors from ev where site=? and name='pageview'")[0];
   const dayName = ts => new Date(ts).toISOString().slice(0, 10);
   const DAY = {}, SRCV = {}, DEVV = {};
-  const pv = g("select path, count(*) n, count(distinct vid) v from ev where site=? and name='pageview' group by path order by n desc");
+  const pv = g("select path, count(*) n, count(distinct case when " + LIVE + " then vid end) v from ev where site=? and name='pageview' group by path order by n desc");
   const cnt = n => Object.fromEntries(g("select path, count(*) n from ev where site=? and name='" + n + "' group by path").map(e => [e.path, e.n]));
   const ck = cnt('cta_click');
   // Ordered funnel per visit: every pageview opens a new visit for that visitor
@@ -224,7 +240,7 @@ function handleStats(q, r, u) {
   // in that order only. Every figure counts a finished visit once, however many
   // calc_result events it sent.
   const of = {}, cur = {};
-  for (const e of g("select vid, vis, path, name, ref, dev, ts from ev where site=? and name in ('pageview','calc_start','calc_result','cta_click') order by ts, id")) {
+  for (const e of g("select vid, vis, path, name, ref, dev, ts from ev where site=? and " + LIVE + " and name in ('pageview','calc_start','calc_result','cta_click') order by ts, id")) {
     const k = e.vid + '|' + (e.vis || '') + '|' + e.path;
     const o = of[e.path] ??= { sess: 0, start: 0, res: 0, cta: 0 };
     if (e.name == 'pageview') {
@@ -289,7 +305,7 @@ function handleStats(q, r, u) {
   if (fields.length) ins.push({ t: 'warn', m: `Most people quit at field "${fields[0].f}" on ${fields[0].path} (${fields[0].n} exits). Simplify or add a hint there.` });
 
   r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store', ...SEC_HEADERS });
-  r.end(JSON.stringify({ tot, series, pages, src, dev, buckets, fields, f, ins, cpc: CPC }));
+  r.end(JSON.stringify({ tot, series, pages, src, dev, buckets, fields, f, ins, cpc: CPC, idwin: VID_RETENTION_DAYS }));
 }
 
 // ---- CSV export (raw events for one site) -------------------------------------------
