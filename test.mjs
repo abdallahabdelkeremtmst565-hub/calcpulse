@@ -1,7 +1,7 @@
 // Tests: funnel, input ranges, auth, escaping, size limit, rate limit, secrets, retention, tracker exit logic. Run: npm test
 import {spawn} from 'node:child_process';import fs from 'node:fs';import vm from 'node:vm';import {DatabaseSync} from 'node:sqlite';
 const R=[];const check=(n,a,b)=>R.push([n,a,b]);const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const SEC={TOKEN:'t'.repeat(24),SECRET:'s'.repeat(24)};
+const SEC={TOKEN:'7f3a9c1e5b2d8046af71c3e9',SECRET:'b81d4f6a02c97e35d1a8f64b'};
 const boot=async(port,env,db)=>{const p=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:String(port),DB:db||'/tmp/cp-test-'+port+'-'+Date.now()+'.db',...env},stdio:['ignore','ignore','ignore']});await sleep(1200);return p};
 const H={authorization:'Bearer '+SEC.TOKEN};
 
@@ -28,6 +28,9 @@ const ov=(b,i)=>fetch(U+'/e',{method:'POST',headers:{'x-forwarded-for':'6.6.6.6'
 for(const [n,i] of [['pageview','aaaaaaaa'],['pageview','bbbbbbbb'],['calc_start','aaaaaaaa'],['calc_start','bbbbbbbb'],['calc_result','aaaaaaaa'],['cta_click','aaaaaaaa'],['cta_click','bbbbbbbb']])await ov({n},i);
 // text values with no allowlist set for that key are dropped, not learned
 await ov({n:'field_exit',p:{field:'rate',offer:'card-a',note:'x'}},'aaaaaaaa');
+// a visit that sends the same result three times counts once in every figure (source, device, day)
+const rp=(b)=>fetch(U+'/e',{method:'POST',headers:{'x-forwarded-for':'7.7.7.7','user-agent':'t'},body:JSON.stringify({s:'rep',w:500,u:'/loan',i:'cccccccc',r:'https://news.example/x',...b})});
+for(const n of['pageview','calc_start','calc_result','calc_result','calc_result'])await rp({n});
 await sleep(300);
 const get=(path,h=H)=>fetch(U+path,{headers:h});
 const s=await (await get('/api/stats?site=t')).json();
@@ -43,6 +46,10 @@ const so=await (await get('/api/stats?site=ov')).json(),po=so.pages.find(x=>x.pa
 check('overlapping visits are two visits',po.n,2);
 check('overlapping visits: both started, only one finished, only the finished one can click',[so.f.pv,so.f.res,so.f.cta],[2,1,1]);
 check('visit id is stored only as a salted hash',/aaaaaaaa|bbbbbbbb/.test(await (await get('/export.csv?site=ov')).text()),false);
+const sr=await (await get('/api/stats?site=rep')).json();
+check('repeated result events count the visit once: source',sr.src.find(x=>x.ref=='news.example').calcs,1);
+check('repeated result events count the visit once: device',sr.dev.find(x=>x.dev=='mobile').c,1);
+check('repeated result events count the visit once: day and funnel',[sr.series.reduce((a,x)=>a+x.calcs,0),sr.f.res],[1,1]);
 check('top quit field',s.fields[0].f,'rate');
 check('balance stored as range',s.buckets.some(b=>b.props.includes('"balance":"5000+"')),true);
 check('numeric string bucketed, text keys dropped, field and offer outside the allowlists are (other)',rt&&rt.props,'{"balance":"5000+","debt":"negative","field":"(other)","offer":"(other)"}');
@@ -69,6 +76,20 @@ const codes=[];for(let i=0;i<9;i++)codes.push((await fetch('http://127.0.0.1:819
 check('rate limit returns 429 after the limit',codes.filter(c=>c==429).length,4);
 check('rate limit allows the first requests',codes.slice(0,5).every(c=>c==204),true);
 p2.kill();
+
+// ---- weak secrets are refused
+for(const [tk,sc] of [['a'.repeat(32),SEC.SECRET],[SEC.TOKEN,SEC.TOKEN],['changemechangeme12345',SEC.SECRET],['abababababababababab',SEC.SECRET],[SEC.TOKEN,'password-password-1234'],['0123456789012345',SEC.SECRET]]){
+ const pw=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:'8195',DB:'/tmp/cp-test-w.db',TOKEN:tk,SECRET:sc},stdio:'ignore'});
+ check('refuses weak or equal secrets: '+tk.slice(0,12)+'/'+sc.slice(0,8),await new Promise(r=>pw.on('exit',r)),1)}
+// ---- delivery: valid event 204 and stored, filtered event 204, database failure 500
+const ddb='/tmp/cp-test-del-'+Date.now()+'.db';const p5=await boot(8194,{...SEC},ddb);
+const send5=(b)=>fetch('http://127.0.0.1:8194/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'d',u:'/a',...b})});
+check('valid event is accepted',(await send5({n:'pageview'})).status,204);
+await sleep(150);check('valid event is stored',(await (await fetch('http://127.0.0.1:8194/export.csv?site=d',{headers:H})).text()).includes('/a'),true);
+check('unknown event name is dropped quietly',(await send5({n:'nope'})).status,204);
+{const d=new DatabaseSync(ddb);d.exec('drop table ev');d.close()}
+check('failed database write returns 500, not 204',(await send5({n:'pageview'})).status,500);
+p5.kill();
 
 // ---- secrets are required
 const p3=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:'8197',DB:'/tmp/cp-test-x.db',TOKEN:'',SECRET:'dev'},stdio:'ignore'});
