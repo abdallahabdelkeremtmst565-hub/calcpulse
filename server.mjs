@@ -62,10 +62,14 @@ const MAX_REFS = Number(process.env.MAX_REFS_PER_DAY || 200);
 const MAX_FUNNEL_ROWS = Number(process.env.MAX_FUNNEL_ROWS || 200000); // newest in-window funnel events read per stats call
 const MAX_PATHS = Number(process.env.MAX_PATHS || 200);               // distinct page paths per site; the rest become '/(other)'
 const MAX_EVENTS_DAY = Number(process.env.MAX_EVENTS_PER_SITE_DAY || 50000); // events stored per site per UTC day
-const MAX_DB_MB = Number(process.env.MAX_DB_MB || 2048);              // intake pauses while the database file is larger
+// Per-site override of that cap: SITE_EVENT_CAPS=shop:500000,blog:10000
+const SITE_CAPS = Object.fromEntries((process.env.SITE_EVENT_CAPS || '').split(',').filter(Boolean).map(x => { const [k, v] = x.split(':'); return [k.trim(), Number(v)]; }).filter(([k, v]) => k && v > 0));
+const capFor = site => SITE_CAPS[site] ?? MAX_EVENTS_DAY;
+const MAX_DB_MB = Number(process.env.MAX_DB_MB || 512);              // intake pauses while the database file is larger
 const SITE_RATE = Number(process.env.SITE_RATE_PER_MIN || 6000);      // events per site per minute, all clients together
 const STATS_TTL = Number(process.env.STATS_CACHE_SECONDS ?? 30) * 1000; // 0 disables the stats cache
-const C = { refsCapped: 0, pathsCapped: 0, refsCompacted: 0, vacuums: 0, ipCapped: 0, limited: 0, siteLimited: 0, rejectedSites: 0, rejectedOrigins: 0, dropped: 0, slowStats: 0, maxStatsMs: 0 };
+let floodAt = 0; // last time a flood defence tripped (dropped, per-site limit, per-address share)
+const C = { pathsCompacted: 0, refsCapped: 0, pathsCapped: 0, refsCompacted: 0, vacuums: 0, ipCapped: 0, limited: 0, siteLimited: 0, rejectedSites: 0, rejectedOrigins: 0, dropped: 0, slowStats: 0, maxStatsMs: 0 };
 // Intake accepts up to 10x MAX_REFS_PER_DAY distinct hosts per day (a soft ceiling that
 // bounds growth); the hourly compaction (compactRefs) then keeps only the top
 // MAX_REFS_PER_DAY by traffic, established hosts first, and folds the rest into
@@ -105,7 +109,7 @@ const ipOver = (site, ip) => {
   if (!ipCounts.has(k) && ipCounts.size >= 50000) ipCounts.delete(ipCounts.keys().next().value);
   const n = (ipCounts.get(k) || 0) + 1;
   ipCounts.set(k, n);
-  return n > Math.max(20, MAX_EVENTS_DAY * IP_SHARE);
+  return n > Math.max(20, capFor(site) * IP_SHARE);
 };
 // Optional allowlists.
 const SITES = process.env.SITES ? new Set(process.env.SITES.split(',')) : null;           // site ids to accept
@@ -164,6 +168,19 @@ const evictOldest = () => {
     console.error('MAX_ROWS=' + MAX_ROWS + ' exceeded: dropped the ' + (n - MAX_ROWS) + ' oldest rows.');
   }
 };
+// Same idea as referrers: intake takes up to 10x MAX_PATHS distinct paths a day, then
+// the maintenance run keeps the busiest MAX_PATHS (last 7 days) and folds the rest
+// into '/(other)', so junk paths that arrived first do not push real pages out.
+const compactPaths = () => {
+  const from = Date.now() - 7 * 864e5;
+  for (const { site } of db.prepare('select distinct site from ev').all()) {
+    const rows = db.prepare("select path, count(*) n from ev where site=? and ts>=? and path != '/(other)' group by path order by n desc, path").all(site, from);
+    if (rows.length <= MAX_PATHS) continue;
+    const fold = db.prepare("update ev set path='/(other)' where site=? and path=?");
+    for (const x of rows.slice(MAX_PATHS)) { fold.run(site, x.path); C.pathsCompacted++; }
+  }
+  sitePaths.clear();
+};
 const compactRefs = () => {
   const from = Date.now() - 7 * 864e5;
   for (const { site } of db.prepare('select distinct site from ev').all()) {
@@ -177,15 +194,28 @@ const compactRefs = () => {
 };
 // The file does not shrink when rows are deleted. When it is over the size cap after
 // the age and row purges, VACUUM it so the pause lifts without a manual step.
+let lastVacuum = 0;
+const require_dir = f => f.includes('/') ? f.slice(0, f.lastIndexOf('/')) || '/' : '.';
 const vacuumIfFull = () => {
   checkDbSize();
   if (!dbFull) return;
-  try { db.exec('VACUUM'); C.vacuums++; } catch (e) { console.error('VACUUM failed:', e.message); }
+  // At most once per VACUUM_MIN_HOURS (default 12), and only with enough free disk:
+  // VACUUM rewrites the file, so it needs about its size in free space.
+  const minGap = Number(process.env.VACUUM_MIN_HOURS ?? 12) * 36e5;
+  if (Date.now() - lastVacuum < minGap) return;
+  try {
+    const f = process.env.DB || 'calcpulse.db';
+    const need = fs.statSync(f).size * 1.2, fsx = fs.statfsSync(require_dir(f));
+    if (fsx.bavail * fsx.bsize < need) { console.error('VACUUM skipped: not enough free disk (' + Math.round(need / 1048576) + ' MB needed).'); return; }
+    const t0 = Date.now();
+    db.exec('VACUUM'); C.vacuums++; lastVacuum = Date.now();
+    console.error('VACUUM took ' + (Date.now() - t0) + ' ms');
+  } catch (e) { console.error('VACUUM failed:', e.message); }
   checkDbSize();
 };
 let logged = {};
 const maintain = () => {
-  purgeOld(); evictOldest(); compactRefs(); eraseOldIds(); vacuumIfFull();
+  purgeOld(); evictOldest(); compactRefs(); compactPaths(); eraseOldIds(); vacuumIfFull();
   const delta = {};
   for (const k of Object.keys(C)) if (C[k] != (logged[k] || 0) && k != 'maxStatsMs') delta[k] = C[k] - (logged[k] || 0);
   if (Object.keys(delta).length) console.error('since last run: ' + JSON.stringify(delta));
@@ -198,9 +228,20 @@ const fromProxy = q => {
   const a = Buffer.from(String(q.headers['x-proxy-secret'] || '')), b = Buffer.from(PROXY_SECRET);
   return a.length == b.length && crypto.timingSafeEqual(a, b);
 };
-const clientIp = q => fromProxy(q)
+// IPv6 clients are keyed by their /64 prefix: one subscriber usually owns a whole /64
+// and can rotate through all its addresses, so per-address limits would be useless.
+// IPv4 (and IPv4-mapped IPv6) addresses are used as they are.
+const ipKey = ip => {
+  ip = String(ip || '').replace(/^::ffff:/i, '').replace(/%.*$/, '');
+  if (!ip.includes(':')) return ip;
+  const [head, tail = ''] = ip.split('::');
+  const h = head ? head.split(':') : [], t = tail ? tail.split(':') : [];
+  const full = ip.includes('::') ? [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t] : h;
+  return full.slice(0, 4).map(x => (x || '0').toLowerCase().replace(/^0+(?=.)/, '')).join(':') + '::/64';
+};
+const clientIp = q => ipKey(fromProxy(q)
   ? (String(q.headers['x-forwarded-for'] || '').split(',').pop().trim() || q.socket.remoteAddress)
-  : q.socket.remoteAddress;
+  : q.socket.remoteAddress);
 const dayCounts = new Map(); // 'site|day' -> events stored today (rebuilt from the database after a restart)
 const today = () => new Date().toISOString().slice(0, 10);
 const dayCount = site => {
@@ -222,7 +263,7 @@ const pathKey = (site, path) => {
     sitePaths.set(k, set);
   }
   if (set.has(path)) return path;
-  if (set.size >= MAX_PATHS) { C.pathsCapped++; return '/(other)'; }
+  if (set.size >= MAX_PATHS * 10) { C.pathsCapped++; return '/(other)'; }
   set.add(path);
   return path;
 };
@@ -308,6 +349,30 @@ const SEC_HEADERS = {
 //   - 4 KB body cap, per-address rate limit, field allowlists, ranges for numbers
 //   - no IP, user agent or free text stored
 // For a determined forger, rate-limit at the proxy or CDN and watch for outliers.
+const INS = db.prepare('insert into ev(ts, site, path, name, ref, dev, vid, props, vis) values(?,?,?,?,?,?,?,?,?)');
+let queue = [], flushing = false;
+const done = (r, ok) => {
+  if (ok) r.writeHead(204, { 'access-control-allow-origin': '*' });
+  else r.writeHead(500, { 'access-control-allow-origin': '*', 'retry-after': '30' });
+  r.end();
+};
+const flush = () => {
+  flushing = false;
+  const batch = queue; queue = [];
+  let ok = false;
+  try {
+    db.exec('begin');
+    for (const [row] of batch) INS.run(...row);
+    db.exec('commit');
+    ok = true;
+  } catch (e) { try { db.exec('rollback'); } catch {} }
+  if (ok) { for (const [row, r] of batch) { bumpDay(row[1]); done(r, true); } return; }
+  for (const [row, r] of batch) { // the batch failed: find out which rows really fail
+    try { INS.run(...row); bumpDay(row[1]); done(r, true); }
+    catch (e) { console.error('db write failed:', e.code || e.message); done(r, false); }
+  }
+};
+const enqueue = (row, r) => { queue.push([row, r]); if (!flushing) { flushing = true; setImmediate(flush); } };
 function handleEvent(q, r) {
   const ip = clientIp(q);
   if (limited(ip)) { C.limited++; r.writeHead(429, { 'retry-after': '60' }); return r.end(); }
@@ -338,11 +403,11 @@ function handleEvent(q, r) {
       const site = String(j.s || '');
       if (!/^[\w.-]{1,40}$/.test(site)) throw 0;
       if (!siteAllowed(site)) { C.rejectedSites++; throw 0; }
-      if (siteLimited(site)) { C.siteLimited++; limitedSite = true; throw 0; }
+      if (siteLimited(site)) { C.siteLimited++; floodAt = Date.now(); limitedSite = true; throw 0; }
       let path = /^\/[\w\-./%~]{0,119}$/.test(String(j.u)) ? String(j.u) : '/(other)';
       path = pathKey(site, path);
-      if (dbFull || dayCount(site) >= MAX_EVENTS_DAY) { C.dropped++; throw 0; }
-      if (ipOver(site, ip)) { C.ipCapped++; throw 0; }
+      if (dbFull || dayCount(site) >= capFor(site)) { C.dropped++; floodAt = Date.now(); throw 0; }
+      if (ipOver(site, ip)) { C.ipCapped++; floodAt = Date.now(); throw 0; }
       const vid = crypto.createHash('sha256').update(salt() + ip + (q.headers['user-agent'] || '')).digest('hex').slice(0, 12);
       const vis = /^[a-z0-9]{8,32}$/.test(String(j.i || ''))
         ? crypto.createHash('sha256').update(salt() + vid + j.i).digest('hex').slice(0, 10) : '';
@@ -369,14 +434,9 @@ function handleEvent(q, r) {
     // Invalid or filtered events get 204 (nothing to retry). A failed database
     // write gets 500 so the failure is visible and logged.
     if (row) {
-      try {
-        db.prepare('insert into ev(ts, site, path, name, ref, dev, vid, props, vis) values(?,?,?,?,?,?,?,?,?)').run(...row);
-        bumpDay(row[1]);
-      } catch (e) {
-        console.error('db write failed:', e.code || e.message);
-        r.writeHead(500, { 'access-control-allow-origin': '*', 'retry-after': '30' });
-        return r.end();
-      }
+      // Queued and written in one transaction per turn of the event loop: under load many
+      // events share one commit. The response is sent only after the write succeeded.
+      return enqueue(row, r);
     }
     r.writeHead(204, { 'access-control-allow-origin': '*' });
     r.end();
@@ -517,7 +577,7 @@ function handleStats(q, r, u) {
   }
   if (fields.length) ins.push({ t: 'warn', m: `Most people quit at field "${fields[0].f}" on ${fields[0].path} (${fields[0].n} exits). Simplify or add a hint there.` });
 
-  const body = JSON.stringify({ tot, series, pages, src, dev, buckets, fields, f, ins, cpc: CPC, idwin: VID_RETENTION_DAYS, partial });
+  const body = JSON.stringify({ tot, series, pages, src, dev, buckets, fields, f, ins, cpc: CPC, idwin: VID_RETENTION_DAYS, partial, flood: Date.now() - floodAt < 36e5 });
   const ms = Date.now() - t0;
   C.maxStatsMs = Math.max(C.maxStatsMs, ms);
   if (ms > 1000) { C.slowStats++; console.error('slow /api/stats for site ' + s + ': ' + ms + ' ms'); }
@@ -583,7 +643,7 @@ http.createServer((q, r) => {
   if (u.pathname == '/api/health') {
     let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return r.end(JSON.stringify({ ok: true, version: '0.12', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
+    return r.end(JSON.stringify({ ok: true, version: '0.13', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
   }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);

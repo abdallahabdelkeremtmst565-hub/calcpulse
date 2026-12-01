@@ -263,7 +263,7 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
   fields:[{path:'/other',f:'rate',n:1}],
   f:{pv:7,start:4,res:3,cta:1},
   ins:[{t:'good',m:'/calc earns the most from offer clicks: $0.5 estimated (all-time), $83.33 per 1,000 visitors in the last 7 day(s). Keep the offer slot here.'},{t:'warn',m:'Mobile finishes calculations 33% less than desktop. Test the calculator on a phone.'},{t:'warn',m:'Most people quit at field "rate" on /other (1 exits). Simplify or add a hint there.'}],
-  cpc:0.5,idwin:7,partial:false};
+  cpc:0.5,idwin:7,partial:false,flood:false};
  check('golden: stats output for a fixed dataset is unchanged',gold,expected)}
 
 
@@ -337,20 +337,18 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
 // ---- v0.11: TRUST_PROXY needs PROXY_SECRET, stats cache, path cap, per-site cap, row cap, CSV stream
 {const pt=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:'8180',DB:'/tmp/cp-test-tp.db',...SEC,TRUST_PROXY:'1'},stdio:'ignore'});
  check('TRUST_PROXY=1 without PROXY_SECRET refuses to start',await new Promise(r=>pt.on('exit',r)),1)}
-{const pc=await boot(8179,{...SEC,STATS_CACHE_SECONDS:'60',MAX_PATHS:'3',MAX_EVENTS_PER_SITE_DAY:'6'});
+{const pc=await boot(8179,{...SEC,STATS_CACHE_SECONDS:'60',MAX_EVENTS_PER_SITE_DAY:'6'});
  const pe2=(u)=>fetch('http://127.0.0.1:8179/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'cc',u,n:'pageview'})});
  for(const u of ['/a','/b','/c','/d'])await pe2(u);
  await sleep(150);
  const st=()=>fetch('http://127.0.0.1:8179/api/stats?site=cc',{headers:H}).then(r=>r.json());
  const s1=await st();
- check('path cap: 4th distinct path folds into /(other)',s1.pages.map(p=>p.path).sort(),['/(other)','/a','/b','/c']);
+ check('four distinct paths are all kept while far below the intake ceiling',s1.pages.map(p=>p.path).sort(),['/a','/b','/c','/d']);
  await pe2('/a');await pe2('/a');await sleep(150);
  check('stats cache serves the same body inside the TTL',(await st()).tot.pv,4);
  await pe2('/a');await pe2('/a');await sleep(150);
  const csv=await (await fetch('http://127.0.0.1:8179/export.csv?site=cc',{headers:H})).text();
  check('per-site daily event cap: 6 stored, the rest dropped; CSV streams header + 6 rows',csv.trim().split('\n').length,7);
- const hzp=await (await fetch('http://127.0.0.1:8179/api/health',{headers:H})).json();
- check('path cap trips are counted (pathsCapped) and the cap is per day',hzp.counters.pathsCapped>=1,true);
  pc.kill()}
 {const rdb='/tmp/cp-test-rows-'+Date.now()+'.db';
  {const d=new DatabaseSync(rdb);d.exec('create table ev(id integer primary key,ts integer,site text,path text,name text,ref text,dev text,vid text,props text,vis text)');
@@ -426,6 +424,48 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  const hz=await (await fetch('http://127.0.0.1:8172/api/health',{headers:H})).json();
  check('size pause lifts after eviction by itself (VACUUM ran, file shrank, intake accepts events)',[mb<0.5,hz.intake_paused,hz.counters.vacuums>=1,hz.counters.dropped],[true,false,true,0]);
  pv2.kill()}
+
+
+// ---- v0.13: IPv6 /64 keying, per-site cap override, flood hint, batched writes keep exact counts
+{const p6=await boot(8171,{...SEC,TRUST_PROXY:'1',PROXY_SECRET:GPX,RATE_PER_MIN:'5'});
+ const e6=ip=>fetch('http://127.0.0.1:8171/e',{method:'POST',headers:{...PX,'user-agent':'t','x-forwarded-for':ip},body:JSON.stringify({s:'v6',u:'/',n:'pageview'})}).then(r=>r.status);
+ const same=[];for(let i=1;i<=12;i++)same.push(await e6('2001:db8:1:2:'+i.toString(16)+'::'+i)); // 12 different addresses, one /64
+ check('IPv6: many addresses in one /64 share one limiter bucket (5 accepted, 7 limited)',[same.filter(c=>c==204).length,same.filter(c=>c==429).length],[5,7]);
+ check('IPv6: a different /64 has its own bucket',await e6('2001:db8:1:3::1'),204);
+ check('IPv4-mapped IPv6 is keyed as the IPv4 address',[await e6('::ffff:9.9.9.9'),await e6('9.9.9.9'),await e6('::ffff:9.9.9.9'),await e6('9.9.9.9'),await e6('::ffff:9.9.9.9'),await e6('9.9.9.9')].filter(c=>c==429).length,1);
+ p6.kill()}
+{const pq=await boot(8170,{...SEC,MAX_EVENTS_PER_SITE_DAY:'10',IP_SHARE_PCT:'100',SITE_EVENT_CAPS:'big:30'});
+ const eq=s=>fetch('http://127.0.0.1:8170/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s,u:'/',n:'pageview'})});
+ for(let i=0;i<15;i++){await eq('small');await eq('big')}
+ await sleep(200);
+ const sg=async s=>(await fetch('http://127.0.0.1:8170/api/stats?site='+s,{headers:H})).json();
+ const [a,b]=[await sg('small'),await sg('big')];
+ check('per-site cap override: default site stops at 10, overridden site keeps all 15',[a.tot.pv,b.tot.pv],[10,15]);
+ check('flood hint: the stats payload flags a recent flood once events were dropped',[a.flood,a.partial],[true,false]);
+ pq.kill()}
+{const pw=await boot(8169,{...SEC,RATE_PER_MIN:'100000'});
+ const res=await Promise.all(Array.from({length:500},(_,i)=>fetch('http://127.0.0.1:8169/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'bt',u:'/',n:'pageview',i:'v'+i})}).then(r=>r.status)));
+ await sleep(200);
+ const bs=await (await fetch('http://127.0.0.1:8169/api/stats?site=bt',{headers:H})).json();
+ check('batched writes: 500 concurrent events, all answered 204, all stored once',[res.every(c=>c==204),bs.tot.pv],[true,500]);
+ pw.kill()}
+
+
+// ---- v0.13: paths kept by traffic (top-N compaction), trips counted; health carries security headers
+{const pp=await boot(8168,{...SEC,MAX_PATHS:'2',MAINTAIN_SECONDS:'1',RATE_PER_MIN:'100000'});
+ const pu=(u)=>fetch('http://127.0.0.1:8168/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'pp',u,n:'pageview'})});
+ for(let i=0;i<15;i++)await pu('/junk'+i);                 // junk arrives first, one hit each
+ for(let i=0;i<10;i++)await pu('/real');                    // a real page arrives later with more traffic
+ for(let i=15;i<30;i++)await pu('/junk'+i);                // pushes past the intake ceiling (20)
+ await sleep(2600);
+ const ps=await (await fetch('http://127.0.0.1:8168/api/stats?site=pp',{headers:H})).json();
+ const kept=ps.pages.map(p=>p.path).filter(p=>p!='/(other)');
+ check('top-N paths: the busy real page survives junk that arrived first; at most 2 named paths kept',[kept.includes('/real'),kept.length<=2,ps.pages.find(p=>p.path=='/real').n],[true,true,10]);
+ const hz=await fetch('http://127.0.0.1:8168/api/health',{headers:H});
+ const hj=await hz.json();
+ check('path cap trips and compactions are counted',[hj.counters.pathsCapped>=1,hj.counters.pathsCompacted>=1],[true,true]);
+ check('health response carries the security headers',['x-content-type-options','x-frame-options','content-security-policy','referrer-policy'].every(h=>hz.headers.get(h)),true);
+ pp.kill()}
 
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);
