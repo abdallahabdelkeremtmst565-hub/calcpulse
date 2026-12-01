@@ -33,8 +33,10 @@ let RETENTION_DAYS = Number(process.env.RETENTION_DAYS || 90);
 if (!Number.isFinite(RETENTION_DAYS) || RETENTION_DAYS < 1) { console.error('RETENTION_DAYS must be a positive number of days; using 90.'); RETENTION_DAYS = 90; }
 // After this many days an event's visitor ids are logically erased (see eraseOldIds
 // below), so within-day pseudonyms never persist long. Visitor-level figures
-// (visitors, funnel, use rate) only count events inside this window and never the
-// erased markers; pageview/source/device counts stay exact and all-time.
+// (visitors, funnel, use rate) only count events inside this window, applied by
+// timestamp in every query so expired events drop out immediately, not only after
+// the hourly maintenance run; erased markers never count either.
+// Pageview/source/device counts stay exact and all-time.
 let VID_RETENTION_DAYS = Number(process.env.VID_RETENTION_DAYS || 7);
 if (!Number.isFinite(VID_RETENTION_DAYS) || VID_RETENTION_DAYS < 0) { console.error('VID_RETENTION_DAYS must be a non-negative number of days; using 7.'); VID_RETENTION_DAYS = 7; }
 if (VID_RETENTION_DAYS > RETENTION_DAYS) { console.error('VID_RETENTION_DAYS is longer than RETENTION_DAYS; capped at ' + RETENTION_DAYS + '.'); VID_RETENTION_DAYS = RETENTION_DAYS; }
@@ -226,15 +228,25 @@ function handleStats(q, r, u) {
   const s = u.searchParams.get('site') || '';
   const g = (sql, ...a) => db.prepare(sql).all(s, ...a);
   const day = 864e5;
-  // Visitor-level figures count only rows whose identifiers are still inside the
-  // retention window; erased markers are excluded so old traffic cannot inflate them.
-  const LIVE = "vid not like 'erased-%'";
+  // Visitor-level figures count only events whose timestamp is inside the identifier
+  // window, applied in the query itself: an expired row is out of these figures
+  // immediately, not only after the hourly maintenance run replaces its identifiers.
+  // Erased markers are excluded too. (The cutoff is a number built from Date.now(),
+  // so inlining it is safe.)
+  const LIVE = "ts >= " + (Date.now() - VID_RETENTION_DAYS * 864e5) + " and vid not like 'erased-%'";
   const tot = g("select count(*) pv, count(distinct case when " + LIVE + " then vid end) visitors from ev where site=? and name='pageview'")[0];
   const dayName = ts => new Date(ts).toISOString().slice(0, 10);
   const DAY = {}, SRCV = {}, DEVV = {};
+  // Daily pageview counts are pageview counts: all-time, like every pageview count.
+  // Daily completions are visitor-level: they come from the windowed funnel below.
+  for (const e of g("select ts from ev where site=? and name='pageview'"))
+    (DAY[dayName(e.ts)] ??= { d: dayName(e.ts), pv: 0, calcs: 0 }).pv++;
   const pv = g("select path, count(*) n, count(distinct case when " + LIVE + " then vid end) v from ev where site=? and name='pageview' group by path order by n desc");
   const cnt = n => Object.fromEntries(g("select path, count(*) n from ev where site=? and name='" + n + "' group by path").map(e => [e.path, e.n]));
   const ck = cnt('cta_click');
+  // Offer clicks inside the identifier window: the click base of the per-1,000-
+  // visitors figure, so its window matches the visitor count it is divided by.
+  const ckw = Object.fromEntries(g("select path, count(*) n from ev where site=? and name='cta_click' and " + LIVE + " group by path").map(e => [e.path, e.n]));
   // Ordered funnel per visit: every pageview opens a new visit for that visitor
   // and page; calc_start, calc_result and cta_click attach to the latest visit,
   // in that order only. Every figure counts a finished visit once, however many
@@ -246,7 +258,6 @@ function handleStats(q, r, u) {
     if (e.name == 'pageview') {
       o.sess++;
       cur[k] = { ref: e.ref, dev: e.dev };
-      (DAY[dayName(e.ts)] ??= { d: dayName(e.ts), pv: 0, calcs: 0 }).pv++;
       continue;
     }
     const c = cur[k];
@@ -266,13 +277,16 @@ function handleStats(q, r, u) {
     path: p.path, n: p.n, v: p.v, start: O(p.path).start, calcs: O(p.path).res,
     clicks: ck[p.path] || 0, use: +(O(p.path).res / Math.max(O(p.path).sess, 1) * 100).toFixed(1),
     calc: O(p.path).start > 0,
-    rev: +((ck[p.path] || 0) * CPC).toFixed(2),
-    rpk: +((ck[p.path] || 0) * CPC / p.v * 1000).toFixed(2),
+    rev: +((ck[p.path] || 0) * CPC).toFixed(2), // all-time clicks x CPC: an estimate, not income
+    rpk: p.v ? +((ckw[p.path] || 0) * CPC / p.v * 1000).toFixed(2) : 0, // windowed clicks / windowed visitors
   }));
   const fields = g("select path, json_extract(props,'$.field') f, count(*) n from ev where site=? and name='field_exit' group by path, f order by n desc limit 6");
   const src = g("select ref, count(*) n, count(distinct vid) v, sum(name='cta_click') k from ev where site=? and name in ('pageview','calc_result','cta_click') group by ref order by n desc")
     .map(x => {
-      const pvn = g("select count(*) n from ev where site=? and name='pageview' and ref=? and path in (select distinct path from ev where site=? and name in ('calc_start','calc_result'))", x.ref, s)[0].n;
+      // Use rate: windowed completions (SRCV, from the funnel) over windowed
+      // pageviews on calculator paths from the same source: both sides of the
+      // division sit in the same window, so the rate does not drift as ids expire.
+      const pvn = g("select count(*) n from ev where site=? and name='pageview' and " + LIVE + " and ref=? and path in (select distinct path from ev where site=? and name in ('calc_start','calc_result'))", x.ref, s)[0].n;
       return { ref: x.ref, n: g("select count(*) n from ev where site=? and name='pageview' and ref=?", x.ref)[0].n, calcs: SRCV[x.ref] || 0, use: pvn ? +((SRCV[x.ref] || 0) / pvn * 100).toFixed(1) : 0, clicks: x.k };
     });
   const dev = g("select dev, count(*) n from ev where site=? and name='pageview' group by dev").map(x => ({ dev: x.dev, n: x.n, c: DEVV[x.dev] || 0 }));

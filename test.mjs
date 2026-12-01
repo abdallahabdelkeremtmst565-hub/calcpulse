@@ -155,10 +155,15 @@ for(const way of ['calcpulse','umami-old-name','umami-new-name']){
  const pb=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:'8190',DB:'/tmp/cp-test-badorigin.db',...SEC,ORIGINS:'https://good.example,::bad::'},stdio:'ignore'});
  check('a bad ORIGINS entry refuses to start',await new Promise(r=>pb.on('exit',r)),1)}
 
-// ---- VID_RETENTION_DAYS validation: bad values fall back, over-long values cap
-for(const v of ['abc','-3','500']){
+// ---- VID_RETENTION_DAYS validation: the effective window is reported in the
+// stats payload, so every normalization rule is asserted by its actual value
+for(const [v,want] of [['abc',7],['-3',7],['0',0],['500',30]]){
  const pv=await boot(8189,{...SEC,RETENTION_DAYS:'30',VID_RETENTION_DAYS:v},'/tmp/cp-test-vidval-'+v.replace(/\W/g,'')+'.db');
- check('server accepts and normalizes VID_RETENTION_DAYS='+v,(await fetch('http://127.0.0.1:8189/api/stats?site=x',{headers:H})).status,200);pv.kill()}
+ const st=await (await fetch('http://127.0.0.1:8189/api/stats?site=x',{headers:H})).json();
+ check('VID_RETENTION_DAYS='+v+' gives identifier window '+want+' (bad falls back, 0 kept, over-long capped)',st.idwin,want);pv.kill()}
+{const pv=await boot(8187,{...SEC,RETENTION_DAYS:'abc',VID_RETENTION_DAYS:'500'});
+ const st=await (await fetch('http://127.0.0.1:8187/api/stats?site=x',{headers:H})).json();
+ check('bad RETENTION_DAYS falls back to 90 and caps the identifier window at 90',st.idwin,90);pv.kill()}
 
 // ---- VID_RETENTION_DAYS: old visitor ids are erased, fresh ones kept
 {const vdb='/tmp/cp-test-vid-'+Date.now()+'.db';
@@ -178,6 +183,25 @@ for(const v of ['abc','-3','500']){
  check('erased rows are out of the funnel and page visitor counts',[vst.f.pv,vst.pages.find(x=>x.path=='/old').v,vst.pages.find(x=>x.path=='/new').v],[1,0,1]);
  check('stats payload carries the identifier window',vst.idwin,1);
  pv.kill()}
+
+// ---- identifier cutoff: applied by timestamp in the queries themselves, so an
+// event whose visitor id expired but is not yet erased (maintenance runs at start
+// and hourly) is out of visitor-level figures immediately, while its pageview
+// count stays. Rows are inserted after boot, so maintenance has not seen them.
+{const cdb='/tmp/cp-test-cut-'+Date.now()+'.db';
+ const pc=await boot(8186,{...SEC,RETENTION_DAYS:'90',VID_RETENTION_DAYS:'1'},cdb);
+ const now=Date.now();
+ {const d=new DatabaseSync(cdb);
+  const ins=d.prepare('insert into ev(ts,site,path,name,ref,dev,vid,vis) values(?,?,?,?,?,?,?,?)');
+  ins.run(now-23*3600e3,'cut','/in','pageview','x','desktop','insidevid','in1');     // 1 h inside the window
+  ins.run(now-25*3600e3,'cut','/out','pageview','x','desktop','outsidevid','out1'); // 1 h past it, not yet erased
+  ins.run(now-25*3600e3,'cut','/out','calc_start','x','desktop','outsidevid','out1');
+  d.close()}
+ const cst=await (await fetch('http://127.0.0.1:8186/api/stats?site=cut',{headers:H})).json();
+ check('expired-but-not-erased rows still count as pageviews (all-time counts)',cst.tot.pv,2);
+ check('cutoff applies in the query before maintenance: expired visitor excluded',cst.tot.visitors,1);
+ check('expired rows are out of the funnel and page visitor counts immediately',[cst.pages.find(x=>x.path=='/out').v,cst.pages.find(x=>x.path=='/out').start,cst.pages.find(x=>x.path=='/in').v],[0,0,1]);
+ pc.kill()}
 
 // ---- umami bridge: both script-loading orders reach CalcPulse and Umami
 const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBeacon:(u,b)=>sent.push(JSON.parse(b))},location:{pathname:'/x',hostname:'h'},innerWidth:1000,
