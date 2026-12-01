@@ -539,5 +539,17 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  const pm=spawnSync('node',['--no-warnings',base+'/server.mjs'],{env:{...process.env,PORT:'8157',DB:base+'/x.db',...SEC},encoding:'utf8',timeout:8000});
  check('missing static files: start-up fails at once with a clear message',[pm.status,/dash\.html is missing/.test(pm.stderr)],[1,true]);}
 
+{const dbb='/tmp/cp-test-boot-'+Date.now()+'.db';
+ {const d=new DatabaseSync(dbb);d.exec('create table z(x)');d.close()}
+ const lk=new DatabaseSync(dbb);lk.exec('begin exclusive');
+ const t0=Date.now();
+ const pb=spawnSync('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:'8156',DB:dbb,BOOT_LOCK_WAIT_S:'1',...SEC},encoding:'utf8',timeout:15000});
+ check('locked database at boot: exits with a clear message after the wait, no stack trace',[pb.status,/Cannot start: the database/.test(pb.stderr),/\n\s+at /.test(pb.stderr),Date.now()-t0>=900],[1,true,false,true]);
+ const pr=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:'8156',DB:dbb,BOOT_LOCK_WAIT_S:'6',...SEC},stdio:['ignore','ignore','ignore']});
+ await sleep(1000);lk.exec('rollback');lk.close();await sleep(1500);
+ const up=await fetch('http://127.0.0.1:8156/api/health',{headers:H}).then(r=>r.status).catch(()=>0);
+ check('a lock released within the wait: the server starts normally',up,200);
+ pr.kill()}
+
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);

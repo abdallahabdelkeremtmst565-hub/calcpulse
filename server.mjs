@@ -153,14 +153,22 @@ if (weak(TOKEN) || weak(SECRET) || TOKEN === SECRET) {
 
 // ---- database ------------------------------------------------------------------
 const db = new DatabaseSync(process.env.DB || 'calcpulse.db');
-db.exec('pragma busy_timeout = ' + Number(process.env.BUSY_TIMEOUT_MS ?? 100)); // short wait for transient locks; the event loop is blocked meanwhile, so keep it small
+// At start-up nothing is being served yet, so the database may be waited for (BOOT_LOCK_WAIT_S,
+// default 10 s) while another process holds it; after that the server stops with a clear message.
+try {
+db.exec('pragma busy_timeout = ' + Math.round(Number(process.env.BOOT_LOCK_WAIT_S ?? 10) * 1000));
 db.exec(`create table if not exists ev(
   id integer primary key, ts integer, site text, path text, name text,
   ref text, dev text, vid text, props text);
   create index if not exists i1 on ev(site, ts);
   create index if not exists i2 on ev(site, name, ts);
   create index if not exists i3 on ev(site, ref);`);
-try { db.exec('alter table ev add column vis text') } catch {} // visit id hash, added in v0.5
+try { db.exec('alter table ev add column vis text') } catch (e) { if (/locked|busy/i.test(String(e.message))) throw e; } // visit id hash, added in v0.5 (fails harmlessly when it exists)
+} catch (e) {
+  console.error('Cannot start: the database ' + (process.env.DB || 'calcpulse.db') + ' could not be opened for writing (' + (e.message || e) + '). Another process (a backup, a shell, a second CalcPulse) may be holding it; stop that and start again.');
+  process.exit(1);
+}
+db.exec('pragma busy_timeout = ' + Number(process.env.BUSY_TIMEOUT_MS ?? 100)); // short wait for transient locks while serving; the event loop is blocked meanwhile, so keep it small
 
 const purgeOld = () => db.prepare('delete from ev where ts < ?').run(Date.now() - RETENTION_DAYS * 864e5);
 // Identifier erasure: replace the daily visitor hash and visit hash of old events
@@ -718,7 +726,7 @@ http.createServer((q, r) => {
   if (u.pathname == '/api/health') {
     let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return r.end(JSON.stringify({ ok: true, version: '0.15.1', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
+    return r.end(JSON.stringify({ ok: true, version: '0.15.2', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
   }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);
