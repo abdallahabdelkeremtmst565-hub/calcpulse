@@ -1,46 +1,92 @@
-// Tests: starts the server, sends events, checks stats, ordered funnel, input ranges, auth, escaping. Run: npm test
-import {spawn} from 'node:child_process';
-const db='/tmp/calcpulse-test-'+Date.now()+'.db',U='http://127.0.0.1:8199',TOK='test-token';
-const p=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:'8199',DB:db,CPC:'0.5',TOKEN:TOK},stdio:'inherit'});
-await new Promise(r=>setTimeout(r,1200));
+// Tests: funnel, input ranges, auth, escaping, size limit, rate limit, secrets, retention, tracker exit logic. Run: npm test
+import {spawn} from 'node:child_process';import fs from 'node:fs';import vm from 'node:vm';import {DatabaseSync} from 'node:sqlite';
+const R=[];const check=(n,a,b)=>R.push([n,a,b]);const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const SEC={TOKEN:'t'.repeat(24),SECRET:'s'.repeat(24)};
+const boot=async(port,env,db)=>{const p=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:String(port),DB:db||'/tmp/cp-test-'+port+'-'+Date.now()+'.db',...env},stdio:['ignore','ignore','ignore']});await sleep(1200);return p};
+const H={authorization:'Bearer '+SEC.TOKEN};
+
+// ---- main server
+const U='http://127.0.0.1:8199';
+const p=await boot(8199,{...SEC,CPC:'0.5',TRUST_PROXY:'1',RATE_PER_MIN:'5000',FIELDS:'rate,amount,term'});
 const post=(b,ip,ua='t')=>fetch(U+'/e',{method:'POST',headers:{'x-forwarded-for':ip,'user-agent':ua},body:JSON.stringify({s:'t',w:1200,...b})});
-const H={authorization:'Bearer '+TOK};
-// 10 visitors on /loan: all view, 7 start, 5 finish, 2 of those click an offer, 2 quit at "rate"
 for(let i=0;i<10;i++){const ip='1.1.1.'+i;await post({u:'/loan',n:'pageview',r:'https://google.com/'},ip);
  if(i<7)await post({u:'/loan',n:'calc_start'},ip);
  if(i<5)await post({u:'/loan',n:'calc_result',p:{balance:5200}},ip);
  else if(i<7)await post({u:'/loan',n:'field_exit',p:{field:'rate'}},ip);
  if(i<2)await post({u:'/loan',n:'cta_click',p:{offer:'card-a'}},ip)}
-// out-of-order visitors must not count: result with no pageview or start, offer click before the result
+// out-of-order: result with no pageview; offer click before the result
 await post({u:'/loan',n:'calc_result'},'2.2.2.2');
-await post({u:'/loan',n:'pageview'},'3.3.3.3');await post({u:'/loan',n:'calc_start'},'3.3.3.3');await post({u:'/loan',n:'cta_click'},'3.3.3.3');await post({u:'/loan',n:'calc_result'},'3.3.3.3');
-// bots, unknown events, junk are dropped
+for(const n of['pageview','calc_start','cta_click','calc_result'])await post({u:'/loan',n:n},'3.3.3.3');
+// same visitor, two visits: the first never starts, the second finishes. Must not merge into one funnel.
+for(const n of['pageview','pageview','calc_start','calc_result'])await post({u:'/loan',n:n},'5.5.5.5');
 await post({u:'/loan',n:'pageview'},'9.9.9.9','Googlebot/2.1');
 await post({u:'/loan',n:'drop table'},'9.9.9.8');
 await post({u:'/<script>alert(1)</script>',n:'pageview'},'9.9.9.7');
-// numeric string is bucketed, free text and emails are dropped, negatives do not crash
-await post({u:'/rt',n:'calc_result',p:{balance:'5200',email:'a@b.com',note:'hello',debt:-50,junk:'12abc'}},'4.4.4.4');
-await new Promise(r=>setTimeout(r,300));
-const s=await (await fetch(U+'/api/stats?site=t',{headers:H})).json();
-const pg=s.pages.find(x=>x.path=='/loan');
-const csv=await (await fetch(U+'/export.csv?site=t',{headers:H})).text();
-const rt=s.buckets.find(b=>b.path=='/rt');
-const ok=[
- ['pageviews counted, bot and bad event dropped',s.tot.pv,12],
- ['/loan started (ordered)',pg.start,8],
- ['/loan finished (ordered, result before start excluded)',pg.calcs,6],
- ['offer clicks raw (revenue base)',pg.clicks,3],
- ['ordered funnel finish',s.f.res,6],
- ['ordered funnel offer click (click before result excluded)',s.f.cta,2],
- ['top quit field',s.fields[0].f,'rate'],
- ['balance stored as range',s.buckets.some(b=>b.props.includes('"balance":"5000+"')),true],
- ['numeric string bucketed',rt&&rt.props,'{"balance":"5000+","debt":"negative"}'],
- ['email and free text never stored',/a@b\.com|hello|12abc/.test(csv),false],
- ['script path not stored',/<script>/.test(csv),false],
- ['no token is 401',(await fetch(U+'/api/stats?site=t')).status,401],
- ['wrong token is 401',(await fetch(U+'/api/stats?site=t',{headers:{authorization:'Bearer nope'}})).status,401],
- ['csv without token is 401',(await fetch(U+'/export.csv?site=t')).status,401],
- ['dashboard page sends CSP',(await fetch(U+'/')).headers.get('content-security-policy')!=null,true],
-];
-let bad=0;for(const [n,a,b] of ok)if(a!==b){bad++;console.log('FAIL',n,'got',a,'want',b)}
-console.log(bad?'FAILED':'ALL PASSED ('+ok.length+' checks)');p.kill();process.exit(bad?1:0);
+await post({u:'/rt',n:'calc_result',p:{balance:'5200',email:'a@b.com',note:'hello',debt:-50,junk:'12abc',field:'<img onerror=x>',offer:'evil-offer'}},'4.4.4.4');
+await sleep(300);
+const get=(path,h=H)=>fetch(U+path,{headers:h});
+const s=await (await get('/api/stats?site=t')).json();
+const pg=s.pages.find(x=>x.path=='/loan'),csv=await (await get('/export.csv?site=t')).text(),rt=s.buckets.find(b=>b.path=='/rt');
+check('pageviews counted, bot and bad event dropped',s.tot.pv,14);
+check('visits (every pageview is a visit)',s.f.pv,14);
+check('/loan started (ordered, per visit)',pg.start,9);
+check('/loan finished (ordered, per visit)',pg.calcs,7);
+check('offer clicks raw (revenue base)',pg.clicks,3);
+check('ordered funnel offer click (click before result excluded)',s.f.cta,2);
+check('second visit of same visitor counted on its own',s.f.res-5-1,1);
+check('top quit field',s.fields[0].f,'rate');
+check('balance stored as range',s.buckets.some(b=>b.props.includes('"balance":"5000+"')),true);
+check('numeric string bucketed, text keys dropped, field outside allowlist is (other)',rt&&rt.props,'{"balance":"5000+","debt":"negative","field":"(other)","offer":"evil-offer"}');
+check('email and free text never stored',/a@b\.com|hello|12abc|onerror/.test(csv),false);
+check('script path not stored',/<script>/.test(csv),false);
+check('no token is 401',(await fetch(U+'/api/stats?site=t')).status,401);
+check('wrong token is 401',(await get('/api/stats?site=t',{authorization:'Bearer nope'})).status,401);
+check('token in URL is not accepted',(await fetch(U+'/api/stats?site=t&token='+SEC.TOKEN)).status,401);
+check('csv without token is 401',(await fetch(U+'/export.csv?site=t')).status,401);
+const csp=(await fetch(U+'/')).headers.get('content-security-policy')||'';
+check('CSP has no unsafe-inline for scripts',/script-src 'self'(;|$)/.test(csp)&&!/script-src[^;]*unsafe-inline/.test(csp),true);
+check('dashboard page has no inline script',/<script(?![^>]*src)/.test(await (await fetch(U+'/')).text()),false);
+check('dash.js is served',(await fetch(U+'/dash.js')).status,200);
+// oversized body is cut off while reading and nothing is stored
+let big;try{big=(await fetch(U+'/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'t',u:'/big',n:'pageview',p:{x:'a'.repeat(50000)}})})).status}catch{big=413}
+check('oversized body rejected',big,413);
+await sleep(200);
+check('oversized body not stored',(await (await get('/export.csv?site=t')).text()).includes('/big'),false);
+p.kill();
+
+// ---- rate limit
+const p2=await boot(8198,{...SEC,RATE_PER_MIN:'5'});
+const codes=[];for(let i=0;i<9;i++)codes.push((await fetch('http://127.0.0.1:8198/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'t',u:'/',n:'pageview'})})).status);
+check('rate limit returns 429 after the limit',codes.filter(c=>c==429).length,4);
+check('rate limit allows the first requests',codes.slice(0,5).every(c=>c==204),true);
+p2.kill();
+
+// ---- secrets are required
+const p3=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:'8197',DB:'/tmp/cp-test-x.db',TOKEN:'',SECRET:'dev'},stdio:'ignore'});
+const code=await new Promise(r=>p3.on('exit',r));check('refuses to start without strong TOKEN and SECRET',code,1);
+
+// ---- retention: old events are deleted at start
+const rdb='/tmp/cp-test-ret-'+Date.now()+'.db';
+{const d=new DatabaseSync(rdb);d.exec('create table ev(id integer primary key,ts integer,site text,path text,name text,ref text,dev text,vid text,props text)');
+ const ins=d.prepare('insert into ev(ts,site,path,name,ref,dev,vid) values(?,?,?,?,?,?,?)');ins.run(Date.now()-5*864e5,'old','/a','pageview','x','desktop','v1');ins.run(Date.now()-3600e3,'old','/b','pageview','x','desktop','v2');d.close()}
+const p4=await boot(8196,{...SEC,RETENTION_DAYS:'2'},rdb);
+const old=await (await fetch('http://127.0.0.1:8196/export.csv?site=old',{headers:H})).text();
+check('events older than RETENTION_DAYS are deleted',[old.includes('/a'),old.includes('/b')],[false,true]);p4.kill();
+
+// ---- tracker: a tab switch is not an exit
+const sent=[];let hidden=null;const timers=[];const L={};
+const ctx={navigator:{sendBeacon:(u,b)=>sent.push(JSON.parse(b).n)},location:{pathname:'/x',hostname:'h'},innerWidth:1000,
+ document:{referrer:'',visibilityState:'visible',currentScript:{getAttribute:k=>k=='data-host'?'http://h':'s',src:'http://h/t.js'},addEventListener:(e,f)=>L[e]=f},
+ addEventListener:(e,f)=>L['w'+e]=f,setTimeout:(f,ms)=>{timers.push([f,ms]);return timers.length},clearTimeout:i=>{if(i)timers[i-1]=null},window:{}};
+ctx.window=ctx;vm.createContext(ctx);vm.runInContext(fs.readFileSync('tracker.js','utf8'),ctx);
+const el={tagName:'INPUT',name:'rate',getAttribute:()=>null,closest:()=>true};
+L.input({target:el});
+ctx.document.visibilityState='hidden';L.visibilitychange();ctx.document.visibilityState='visible';L.visibilitychange();
+timers.forEach(t=>t&&t[1]==30000&&t[0]());
+check('tab switch and return sends no field_exit',sent.includes('field_exit'),false);
+ctx.document.visibilityState='hidden';L.visibilitychange();timers.forEach(t=>t&&t[1]==30000&&t[0]());
+check('staying hidden 30s sends one field_exit',sent.filter(n=>n=='field_exit').length,1);
+L.wpagehide();check('no second field_exit after pagehide',sent.filter(n=>n=='field_exit').length,1);
+
+let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
+console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);
