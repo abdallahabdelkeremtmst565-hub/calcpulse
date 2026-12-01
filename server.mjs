@@ -689,7 +689,7 @@ function handleStats(q, r, u) {
   if (fields.length) ins.push({ t: 'warn', m: `Most people quit at field "${fields[0].f}" on ${fields[0].path} (${fields[0].n} exits). Simplify or add a hint there.` });
 
   // Signals of forged or odd events (inside the visitor-id window), plus what the intake refused since the server started.
-  const heavy = Number(process.env.SUSPECT_EVENTS_PER_VISITOR || 100);
+  const heavy = Math.floor(numEnv('SUSPECT_EVENTS_PER_VISITOR', 100)); // inlined into SQL below, so it must be a plain integer
   const signals = {
     resultsWithoutStart: g("select coalesce(sum(r), 0) n from (select sum(name='calc_result') r, sum(name='calc_start') st from ev where site=? and " + LIVE + " group by vid, path having st = 0 and r > 0)")[0].n,
     heavyVisitors: g("select count(*) n from (select vid from ev where site=? and " + LIVE + " group by vid having count(*) > " + heavy + ")")[0].n,
@@ -804,7 +804,7 @@ http.createServer((q, r) => {
   if (u.pathname == '/api/health') {
     let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return r.end(JSON.stringify({ ok: true, version: '0.16.3', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
+    return r.end(JSON.stringify({ ok: true, version: '0.16.4', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
   }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);

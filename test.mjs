@@ -634,5 +634,10 @@ check('dashboard script compiles (dash.js, tracker.js)',(()=>{try{new vm.Script(
  check('lock/disk failure: the failing write says failed (500), later events say intake-paused',[a,b],[[500,'failed'],[204,'dropped; reason=intake-paused']]);
  pk.kill()}
 
+{const pq=await boot(8147,{...SEC,SUSPECT_EVENTS_PER_VISITOR:"abc'; drop table ev; --"});
+ await fetch('http://127.0.0.1:8147/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'hq',u:'/',n:'pageview'})});await sleep(200);
+ const rq=await fetch('http://127.0.0.1:8147/api/stats?site=hq',{headers:H});const jq=await rq.json().catch(()=>({}));
+ check('non-numeric SUSPECT_EVENTS_PER_VISITOR (even SQL text) falls back to 100: stats still answer, no injection',[rq.status,jq.signals&&jq.signals.heavyThreshold,jq.tot&&jq.tot.pv],[200,100,1]);
+ pq.kill()}
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);
