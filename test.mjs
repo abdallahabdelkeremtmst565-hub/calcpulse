@@ -9,6 +9,7 @@ for(let i=0;i<10;i++){const ip='1.1.1.'+i;await post({u:'/loan',n:'pageview',r:'
  if(i<5)await post({u:'/loan',n:'calc_result',p:{balance:5200}},ip);
  else if(i<7)await post({u:'/loan',n:'field_exit',p:{field:'rate'}},ip);
  if(i<2)await post({u:'/loan',n:'cta_click'},ip)}
+await fetch('http://127.0.0.1:8199/e',{method:'POST',headers:{'x-forwarded-for':'9.9.9.9','user-agent':'Googlebot/2.1'},body:JSON.stringify({s:'t',u:'/loan',n:'pageview'})});
 const s=await (await fetch('http://127.0.0.1:8199/api/stats?site=t')).json();
 const pg=s.pages[0];const ok=[[s.tot.pv,10],[pg.start,7],[pg.calcs,5],[pg.clicks,2],[pg.rev,1],[s.fields[0].f,'rate'],[s.buckets[0].props.includes('balance:5000+'),true]];
 let bad=0;for(const [a,b] of ok)if(a!==b){bad++;console.log('FAIL',a,'!=',b)}
