@@ -81,7 +81,7 @@ check('rate limit allows the first requests',codes.slice(0,5).every(c=>c==204),t
 p2.kill();
 
 // ---- weak secrets are refused
-for(const [tk,sc] of [['a'.repeat(32),SEC.SECRET],[SEC.TOKEN,SEC.TOKEN],['changemechangeme12345',SEC.SECRET],['abababababababababab',SEC.SECRET],[SEC.TOKEN,'password-password-1234'],['0123456789012345',SEC.SECRET]]){
+for(const [tk,sc] of [['a'.repeat(32),SEC.SECRET],[SEC.TOKEN,SEC.TOKEN],['changemechangeme12345',SEC.SECRET],['abababababababababab',SEC.SECRET],[SEC.TOKEN,'password-password-1234'],['0123456789012345',SEC.SECRET]]){ // secret-hook: allow (intentionally weak value, must be refused)
  const pw=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:'8195',DB:'/tmp/cp-test-w.db',TOKEN:tk,SECRET:sc},stdio:'ignore'});
  check('refuses weak or equal secrets: '+tk.slice(0,12)+'/'+sc.slice(0,8),await new Promise(r=>pw.on('exit',r)),1)}
 // ---- delivery: valid event 204 and stored, filtered event 204, database failure 500
@@ -95,7 +95,7 @@ check('failed database write returns 500, not 204',(await send5({n:'pageview'}))
 p5.kill();
 
 // ---- secrets are required
-const p3=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:'8197',DB:'/tmp/cp-test-x.db',TOKEN:'',SECRET:'dev'},stdio:'ignore'});
+const p3=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:'8197',DB:'/tmp/cp-test-x.db',TOKEN:'',SECRET:'dev'},stdio:'ignore'}); // secret-hook: allow (intentionally weak value, must be refused)
 const code=await new Promise(r=>p3.on('exit',r));check('refuses to start without strong TOKEN and SECRET',code,1);
 
 // ---- retention: old events are deleted at start

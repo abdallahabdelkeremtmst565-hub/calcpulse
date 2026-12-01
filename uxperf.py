@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # CalcPulse UX + performance harness. Synthetic data only; headless Chrome via CDP.
 # Usage: python3 cp_uxperf.py [seed|ux|perf|all]
-import json, os, random, sqlite3, subprocess, sys, time, urllib.request
+import json, os, random, secrets, sqlite3, subprocess, sys, time, urllib.request
 
 DB = '/tmp/uxperf-cp.db'
 PORT = 8097
 BASE = 'http://127.0.0.1:%d' % PORT
-TOK = 'c9f1a4e28b7d4036951e8f2ab6c3d751'
-SEC = '3d8a9f04c2e647b19a5d6e0f13829cb7'
+TOK = secrets.token_hex(24)  # fresh per run
+SEC = secrets.token_hex(24)  # fresh per run
 random.seed(42)
 
 SCHEMA = '''create table if not exists ev(

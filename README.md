@@ -100,6 +100,6 @@ Test: `npm test` (108 checks: one-count-per-visit for source, device and day, we
 - `bridge_test.sh`: loads the tracker and a pinned Umami v2 stand-in in headless Chrome in both script orders, after a late replacement of `window.umami`, and with `defineProperty` refused on `window`; fails the build unless every page delivers pageview, calc_start and calc_result to CalcPulse, and pages with a real Umami-side track also deliver to a stand-in Umami collector. Runs in CI on every push.
 
 ## Status and limits
-Early (v0.11). CI runs `npm test` and the real-Chrome bridge test on every push (`.github/workflows/test.yml`). Tested with a smoke test and a sweep of 12 calculator pages on desktop and mobile emulation. Obvious bots (bot, crawler, headless, curl and similar user agents) are dropped; set ALLOW_BOTS=1 to keep them, for example when testing with headless Chrome. Exits are undercounted on mobile browsers that kill background tabs. Revenue figures are estimates from the payout you configure.
+Early (v0.11.1). CI runs `npm test` and the real-Chrome bridge test on every push (`.github/workflows/test.yml`). Tested with a smoke test and a sweep of 12 calculator pages on desktop and mobile emulation. Obvious bots (bot, crawler, headless, curl and similar user agents) are dropped; set ALLOW_BOTS=1 to keep them, for example when testing with headless Chrome. Exits are undercounted on mobile browsers that kill background tabs. Revenue figures are estimates from the payout you configure.
 
 MIT licensed.
