@@ -4,7 +4,8 @@ db.exec(`create table if not exists ev(id integer primary key,ts integer,site te
 try{db.exec('alter table ev add column vis text')}catch{} // visit id (salted hash), added in v0.5
 const CPC=Number(process.env.CPC||0.5); // assumed value of one offer click, USD
 const TOKEN=process.env.TOKEN||'',SECRET=process.env.SECRET||'';
-if(TOKEN.length<16||SECRET.length<16||TOKEN===SECRET){console.error('Refusing to start: set TOKEN and SECRET, each at least 16 characters, and different from each other. Example: TOKEN=$(openssl rand -hex 24) SECRET=$(openssl rand -hex 24)');process.exit(1)}
+const weak=v=>v.length<16||new Set(v).size<10||/^(.{1,4})\1+$/.test(v)||/change.?me|password|secret|token|admin|qwerty|12345|letmein|example/i.test(v); // too short, too few distinct characters, a repeated pattern, or a common word
+if(weak(TOKEN)||weak(SECRET)||TOKEN===SECRET){console.error('Refusing to start: TOKEN and SECRET must each be at least 16 characters with at least 10 distinct characters, no repeated pattern or common word, and different from each other. Example: TOKEN=$(openssl rand -hex 24) SECRET=$(openssl rand -hex 24)');process.exit(1)}
 const TRUST_PROXY=process.env.TRUST_PROXY=='1'; // only behind a proxy that sets X-Forwarded-For itself
 const RATE=Number(process.env.RATE_PER_MIN||120),MAXBODY=4096;
 const clientIp=q=>TRUST_PROXY?(String(q.headers['x-forwarded-for']||'').split(',').pop().trim()||q.socket.remoteAddress):q.socket.remoteAddress;
@@ -27,7 +28,7 @@ http.createServer((q,r)=>{const u=new URL(q.url,'http://x');
  if(u.pathname=='/api/stats'||u.pathname=='/export.csv'){if(!authed(q,u)){r.writeHead(401,{'content-type':'text/plain',...SEC});return r.end('token required')}}
  if(u.pathname=='/t.js'){r.writeHead(200,{'content-type':'text/javascript','access-control-allow-origin':'*'});return r.end(fs.readFileSync('tracker.js'))}
  if(u.pathname=='/e'&&q.method=='POST'){const ip=clientIp(q);if(limited(ip)){r.writeHead(429,{'retry-after':'60'});return r.end()}
-  let b='',n=0,dead=0;q.on('data',c=>{if(dead)return;n+=c.length;if(n>MAXBODY){dead=1;r.writeHead(413,{connection:'close'});r.end();q.destroy();return}b+=c});q.on('end',()=>{if(dead)return;try{if(/bot|crawl|spider|slurp|curl|wget|python-requests|headless|lighthouse|preview/i.test(q.headers['user-agent']||'')&&!process.env.ALLOW_BOTS){r.writeHead(204);return r.end()}const j=JSON.parse(b);
+  let b='',n=0,dead=0;q.on('data',c=>{if(dead)return;n+=c.length;if(n>MAXBODY){dead=1;r.writeHead(413,{connection:'close'});r.end();q.destroy();return}b+=c});q.on('end',()=>{if(dead)return;let row=null;try{if(/bot|crawl|spider|slurp|curl|wget|python-requests|headless|lighthouse|preview/i.test(q.headers['user-agent']||'')&&!process.env.ALLOW_BOTS){r.writeHead(204);return r.end()}const j=JSON.parse(b);
    if(!NAMES.has(j.n))throw 0;const site=String(j.s||'');if(!/^[\w.-]{1,40}$/.test(site)||(SITES&&!SITES.has(site)))throw 0;
    const path=/^\/[\w\-./%~]{0,119}$/.test(String(j.u))?String(j.u):'/(other)';
    // privacy: no IP/UA stored; visitor id = daily-rotating salted hash, never persisted raw
@@ -39,23 +40,27 @@ http.createServer((q,r)=>{const u=new URL(q.url,'http://x');
      if(k=='field'||k=='offer'){if(typeof v=='string'){const t=val(site,k,v);if(t)P[k]=t}}
      else if(typeof v=='number'||(typeof v=='string'&&NUM.test(v.trim()))){const bk=bucket(k,v);if(bk){const [a,c]=bk.split(':');P[a]=c}}}
    const props=Object.keys(P).length?JSON.stringify(P):null;
-   db.prepare('insert into ev(ts,site,path,name,ref,dev,vid,props,vis) values(?,?,?,?,?,?,?,?,?)').run(Date.now(),site,path,j.n,ref||'(direct)',Number(j.w)<640?'mobile':'desktop',vid,props,vis)}catch(e){}
+   row=[Date.now(),site,path,j.n,ref||'(direct)',Number(j.w)<640?'mobile':'desktop',vid,props,vis]}catch(e){}
+   // invalid or filtered events get 204 (nothing to retry). A failed database write gets 500 so the failure is visible and logged.
+   if(row){try{db.prepare('insert into ev(ts,site,path,name,ref,dev,vid,props,vis) values(?,?,?,?,?,?,?,?,?)').run(...row)}catch(e){console.error('db write failed:',e.code||e.message);r.writeHead(500,{'access-control-allow-origin':'*','retry-after':'30'});return r.end()}}
    r.writeHead(204,{'access-control-allow-origin':'*'});r.end()});return}
  if(u.pathname=='/api/stats'){const s=u.searchParams.get('site')||'';const g=(sql,...a)=>db.prepare(sql).all(s,...a);const day=864e5,now=Date.now();
   const tot=g("select count(*) pv,count(distinct vid) visitors from ev where site=? and name='pageview'")[0];
-  const series=g("select strftime('%Y-%m-%d',ts/1000,'unixepoch') d,count(*) pv,sum(name='calc_result') calcs from ev where site=? and name in ('pageview','calc_result') group by d order by d");
+  const day_=ts=>new Date(ts).toISOString().slice(0,10);const DAY={},SRCV={},DEVV={};
   const pv=g("select path,count(*) n,count(distinct vid) v from ev where site=? and name='pageview' group by path order by n desc");
   const cnt=n=>Object.fromEntries(g("select path,count(*) n from ev where site=? and name='"+n+"' group by path").map(e=>[e.path,e.n]));
   const ck=cnt('cta_click');
   // ordered funnel per visit: every pageview opens a new visit for that visitor and page; calc_start, calc_result and cta_click attach to the latest visit, in that order only
-  const of={};const cur={};for(const e of g("select vid,vis,path,name from ev where site=? and name in ('pageview','calc_start','calc_result','cta_click') order by ts,id")){const k=e.vid+'|'+(e.vis||'')+'|'+e.path,o=of[e.path]??={sess:0,start:0,res:0,cta:0};
-   if(e.name=='pageview'){o.sess++;cur[k]={};continue}const c=cur[k];if(!c)continue;
-   if(e.name=='calc_start'&&!c.s){c.s=1;o.start++}else if(e.name=='calc_result'&&c.s&&!c.r){c.r=1;o.res++}else if(e.name=='cta_click'&&c.r&&!c.c){c.c=1;o.cta++}}
+  const of={};const cur={};for(const e of g("select vid,vis,path,name,ref,dev,ts from ev where site=? and name in ('pageview','calc_start','calc_result','cta_click') order by ts,id")){const k=e.vid+'|'+(e.vis||'')+'|'+e.path,o=of[e.path]??={sess:0,start:0,res:0,cta:0};
+   if(e.name=='pageview'){o.sess++;cur[k]={ref:e.ref,dev:e.dev};(DAY[day_(e.ts)]??={d:day_(e.ts),pv:0,calcs:0}).pv++;continue}const c=cur[k];if(!c)continue;
+   // every figure below counts a finished visit once, however many calc_result events it sent
+   if(e.name=='calc_start'&&!c.s){c.s=1;o.start++}else if(e.name=='calc_result'&&c.s&&!c.r){c.r=1;o.res++;(DAY[day_(e.ts)]??={d:day_(e.ts),pv:0,calcs:0}).calcs++;SRCV[c.ref]=(SRCV[c.ref]||0)+1;DEVV[c.dev]=(DEVV[c.dev]||0)+1}else if(e.name=='cta_click'&&c.r&&!c.c){c.c=1;o.cta++}}
+  const series=Object.values(DAY).sort((a,b)=>a.d<b.d?-1:1);
   const O=p=>of[p]||{sess:0,start:0,res:0,cta:0};
   const pages=pv.map(p=>({path:p.path,n:p.n,v:p.v,start:O(p.path).start,calcs:O(p.path).res,clicks:ck[p.path]||0,use:+(O(p.path).res/Math.max(O(p.path).sess,1)*100).toFixed(1),calc:O(p.path).start>0,rev:+((ck[p.path]||0)*CPC).toFixed(2),rpk:+((ck[p.path]||0)*CPC/p.v*1000).toFixed(2)}));
   const fields=g("select path,json_extract(props,'$.field') f,count(*) n from ev where site=? and name='field_exit' group by path,f order by n desc limit 6");
-  const src=g("select ref, count(*) n, count(distinct vid) v, sum(name='calc_result') c, sum(name='cta_click') k from ev where site=? and name in ('pageview','calc_result','cta_click') group by ref order by n desc").map(x=>{const pvn=g("select count(*) n from ev where site=? and name='pageview' and ref=? and path in (select distinct path from ev where site=? and name in ('calc_start','calc_result'))",x.ref,s)[0].n;return {ref:x.ref,n:g("select count(*) n from ev where site=? and name='pageview' and ref=?",x.ref)[0].n,calcs:x.c,use:pvn?+(x.c/pvn*100).toFixed(1):0,clicks:x.k}});
-  const dev=g("select dev,count(*) n,sum(name='calc_result') c from ev where site=? and name in ('pageview','calc_result') group by dev");
+  const src=g("select ref, count(*) n, count(distinct vid) v, sum(name='cta_click') k from ev where site=? and name in ('pageview','calc_result','cta_click') group by ref order by n desc").map(x=>{const pvn=g("select count(*) n from ev where site=? and name='pageview' and ref=? and path in (select distinct path from ev where site=? and name in ('calc_start','calc_result'))",x.ref,s)[0].n;return {ref:x.ref,n:g("select count(*) n from ev where site=? and name='pageview' and ref=?",x.ref)[0].n,calcs:SRCV[x.ref]||0,use:pvn?+((SRCV[x.ref]||0)/pvn*100).toFixed(1):0,clicks:x.k}});
+  const dev=g("select dev,count(*) n from ev where site=? and name='pageview' group by dev").map(x=>({dev:x.dev,n:x.n,c:DEVV[x.dev]||0}));
   const buckets=g("select path,props,count(*) n from ev where site=? and name='calc_result' group by path,props order by n desc limit 8");
   const OV=Object.values(of),f={pv:OV.reduce((a,x)=>a+x.sess,0),start:OV.reduce((a,x)=>a+x.start,0),res:OV.reduce((a,x)=>a+x.res,0),cta:OV.reduce((a,x)=>a+x.cta,0)};
   // insights
