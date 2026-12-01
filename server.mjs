@@ -1,6 +1,7 @@
 import http from 'node:http';import fs from 'node:fs';import crypto from 'node:crypto';import {DatabaseSync} from 'node:sqlite';
 const db=new DatabaseSync(process.env.DB||'calcpulse.db');
 db.exec(`create table if not exists ev(id integer primary key,ts integer,site text,path text,name text,ref text,dev text,vid text,props text);create index if not exists i1 on ev(site,ts);`);
+try{db.exec('alter table ev add column vis text')}catch{} // visit id (salted hash), added in v0.5
 const CPC=Number(process.env.CPC||0.5); // assumed value of one offer click, USD
 const TOKEN=process.env.TOKEN||'',SECRET=process.env.SECRET||'';
 if(TOKEN.length<16||SECRET.length<16||TOKEN===SECRET){console.error('Refusing to start: set TOKEN and SECRET, each at least 16 characters, and different from each other. Example: TOKEN=$(openssl rand -hex 24) SECRET=$(openssl rand -hex 24)');process.exit(1)}
@@ -10,8 +11,8 @@ const clientIp=q=>TRUST_PROXY?(String(q.headers['x-forwarded-for']||'').split(',
 let hits=new Map();setInterval(()=>hits=new Map(),6e4).unref();
 const limited=ip=>{if(hits.size>20000)hits.clear();const n=(hits.get(ip)||0)+1;hits.set(ip,n);return n>RATE};
 const allow=k=>process.env[k]?new Set(process.env[k].split(',').filter(Boolean)):null; // FIELDS / OFFERS: allowed values
-const ALLOW={field:allow('FIELDS'),offer:allow('OFFERS')},LEARNED={}; // without a list, each site may use at most 30 distinct values, then '(other)'
-const val=(site,k,v)=>{v=clean(v).toLowerCase();if(!v)return null;if(ALLOW[k])return ALLOW[k].has(v)?v:'(other)';const set=LEARNED[site+'|'+k]??=new Set();if(set.has(v))return v;if(set.size<30){set.add(v);return v}return '(other)'};
+const ALLOW={field:allow('FIELDS'),offer:allow('OFFERS')}; // explicit allowlists. With no list set, text values for that key are not stored at all.
+const val=(site,k,v)=>{v=clean(v).toLowerCase();if(!v||!ALLOW[k])return null;return ALLOW[k].has(v)?v:'(other)'};
 const RETENTION_DAYS=Number(process.env.RETENTION_DAYS||90);
 const purge=()=>db.prepare('delete from ev where ts<?').run(Date.now()-RETENTION_DAYS*864e5);purge();setInterval(purge,36e5).unref();
 const SITES=process.env.SITES?new Set(process.env.SITES.split(',')):null; // optional: only accept these site ids
@@ -31,13 +32,14 @@ http.createServer((q,r)=>{const u=new URL(q.url,'http://x');
    const path=/^\/[\w\-./%~]{0,119}$/.test(String(j.u))?String(j.u):'/(other)';
    // privacy: no IP/UA stored; visitor id = daily-rotating salted hash, never persisted raw
    const vid=crypto.createHash('sha256').update(salt()+ip+(q.headers['user-agent']||'')).digest('hex').slice(0,12);
+   const vis=/^[a-z0-9]{8,32}$/.test(String(j.i||''))?crypto.createHash('sha256').update(salt()+vid+j.i).digest('hex').slice(0,10):'';
    let ref='';try{ref=j.r?new URL(j.r).hostname.slice(0,60):''}catch{}
    // property allowlist: text only for 'field' and 'offer'; any other key must be numeric (number or numeric string) and is stored as a range only
    const P={};if(j.p&&typeof j.p=='object')for(const [k,v] of Object.entries(j.p).slice(0,8)){if(!/^[A-Za-z_][A-Za-z0-9_]{0,29}$/.test(k))continue;
      if(k=='field'||k=='offer'){if(typeof v=='string'){const t=val(site,k,v);if(t)P[k]=t}}
      else if(typeof v=='number'||(typeof v=='string'&&NUM.test(v.trim()))){const bk=bucket(k,v);if(bk){const [a,c]=bk.split(':');P[a]=c}}}
    const props=Object.keys(P).length?JSON.stringify(P):null;
-   db.prepare('insert into ev(ts,site,path,name,ref,dev,vid,props) values(?,?,?,?,?,?,?,?)').run(Date.now(),site,path,j.n,ref||'(direct)',Number(j.w)<640?'mobile':'desktop',vid,props)}catch(e){}
+   db.prepare('insert into ev(ts,site,path,name,ref,dev,vid,props,vis) values(?,?,?,?,?,?,?,?,?)').run(Date.now(),site,path,j.n,ref||'(direct)',Number(j.w)<640?'mobile':'desktop',vid,props,vis)}catch(e){}
    r.writeHead(204,{'access-control-allow-origin':'*'});r.end()});return}
  if(u.pathname=='/api/stats'){const s=u.searchParams.get('site')||'';const g=(sql,...a)=>db.prepare(sql).all(s,...a);const day=864e5,now=Date.now();
   const tot=g("select count(*) pv,count(distinct vid) visitors from ev where site=? and name='pageview'")[0];
@@ -46,7 +48,7 @@ http.createServer((q,r)=>{const u=new URL(q.url,'http://x');
   const cnt=n=>Object.fromEntries(g("select path,count(*) n from ev where site=? and name='"+n+"' group by path").map(e=>[e.path,e.n]));
   const ck=cnt('cta_click');
   // ordered funnel per visit: every pageview opens a new visit for that visitor and page; calc_start, calc_result and cta_click attach to the latest visit, in that order only
-  const of={};const cur={};for(const e of g("select vid,path,name from ev where site=? and name in ('pageview','calc_start','calc_result','cta_click') order by ts,id")){const k=e.vid+'|'+e.path,o=of[e.path]??={sess:0,start:0,res:0,cta:0};
+  const of={};const cur={};for(const e of g("select vid,vis,path,name from ev where site=? and name in ('pageview','calc_start','calc_result','cta_click') order by ts,id")){const k=e.vid+'|'+(e.vis||'')+'|'+e.path,o=of[e.path]??={sess:0,start:0,res:0,cta:0};
    if(e.name=='pageview'){o.sess++;cur[k]={};continue}const c=cur[k];if(!c)continue;
    if(e.name=='calc_start'&&!c.s){c.s=1;o.start++}else if(e.name=='calc_result'&&c.s&&!c.r){c.r=1;o.res++}else if(e.name=='cta_click'&&c.r&&!c.c){c.c=1;o.cta++}}
   const O=p=>of[p]||{sess:0,start:0,res:0,cta:0};
