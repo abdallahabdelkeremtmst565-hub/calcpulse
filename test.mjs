@@ -578,5 +578,18 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  check('export requires the token and a site',[(await fetch('http://127.0.0.1:8155/api/export/events?site=ex')).status,(await fetch('http://127.0.0.1:8155/api/export/events',{headers:H})).status,(await fetch('http://127.0.0.1:8155/api/export/events?site=ex&format=xml',{headers:H})).status],[401,400,400]);
  px.kill()}
 
+// ---- v0.17: path redaction: names, short ids, query values
+{const pn=await boot(8154,{...SEC,ALLOW_BOTS:'1',PATH_MASK_AFTER:'/users,customers'});
+ const en=u=>fetch('http://127.0.0.1:8154/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'nm',u,n:'pageview'})});
+ const sent=['/orders/ORD-12345/track','/item/id98765','/invoice/48213','/s/a1b2c3d4e5','/users/jane-doe/settings','/customers/Ahmed.Ali','/50-30-20-budget-calculator','/mortgage2024','/blog/2026','/loan?email=jane@x.com&id=7','/loan#token=abc','/go%3Femail%3Da','/u/mail%2540x','/f/3f2504e0-4f89-11d3-9a0c-0305e82c3301','/401k-calculator'];
+ for(const u of sent)await en(u);
+ await sleep(300);
+ const got=(await (await fetch('http://127.0.0.1:8154/api/stats?site=nm',{headers:H})).json()).pages.map(p=>p.path).sort();
+ const want=['/(other)','/50-30-20-budget-calculator','/401k-calculator','/blog/2026','/:id','/invoice/:id','/item/:id','/u/:id','/f/:id','/mortgage2024','/orders/:id/track','/s/:id','/users/:name/settings','/customers/:name'].sort();
+ check('path redaction: short ids and encoded query/email become :id, names after PATH_MASK_AFTER become :name, ordinary page names stay',got,want);
+ const raw=JSON.stringify(got);
+ check('path redaction: no query value, name, email or id from the test inputs reaches the stats',['jane','ahmed','ORD-12345','98765','48213','a1b2c3d4e5','token','email'].filter(x=>raw.toLowerCase().includes(x.toLowerCase())),[]);
+ pn.kill()}
+
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);

@@ -323,11 +323,20 @@ const release = site => pending.set(site, Math.max(0, (pending.get(site) || 1) -
 // PATH_ALLOW=/loan,/mortgage keeps only paths starting with one of those prefixes (the rest become '/(other)').
 const PATH_REDACT = process.env.PATH_REDACT !== '0';
 const PATH_ALLOW = process.env.PATH_ALLOW ? process.env.PATH_ALLOW.split(',').map(x => x.trim()).filter(Boolean) : null;
-const idSeg = x => /%40|%2540/i.test(x) || /^\d{6,}$/.test(x) || /^[0-9a-f]{16,}$/i.test(x) || (/^[\w-]{24,}$/.test(x) && /\d/.test(x));
+// What counts as an id: an encoded @ ? # = & (an email or a query string hidden in the path),
+// 5+ digits, 1-6 letters then 3+ digits (ORD-12345, id98765), 16+ hex, a UUID, a 24+ character token (letters, digits, underscore) with a
+// digit, or an 8-23 character mix that switches between letters and digits 3+ times (a1b2c3d4e5).
+// Real page names such as /50-30-20-budget-calculator or /mortgage2024 are kept.
+const swaps = x => (x.match(/\d[a-z]|[a-z]\d/gi) || []).length;
+const idSeg = x => /%(40|25(40|3f|23|3d|26)|3f|23|3d|26)/i.test(x) || /^\d{5,}$/.test(x) || /^[a-z]{1,6}[-_]?\d{3,}$/i.test(x) || /^[0-9a-f]{16,}$/i.test(x) || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(x) || (/^\w{24,}$/.test(x) && /\d/.test(x)) || (/^[a-z0-9]{8,23}$/i.test(x) && swaps(x) >= 3);
+// Names cannot be recognized. PATH_MASK_AFTER=/users,/customers stores the segment after those prefixes as ':name'.
+const PATH_MASK_AFTER = process.env.PATH_MASK_AFTER ? process.env.PATH_MASK_AFTER.split(',').map(x => x.trim().replace(/^\/|\/$/g, '')).filter(Boolean) : [];
 const redactPath = p => {
   if (p === '/(other)') return p;
   if (PATH_ALLOW && !PATH_ALLOW.some(a => p === a || p.startsWith(a.endsWith('/') ? a : a + '/') || p.startsWith(a + '-'))) return '/(other)';
-  return PATH_REDACT ? p.split('/').map(x => idSeg(x) ? ':id' : x).join('/') : p;
+  if (!PATH_REDACT) return p;
+  const seg = p.split('/');
+  return seg.map((x, i) => i > 0 && PATH_MASK_AFTER.includes(seg[i - 1]) && x ? ':name' : idSeg(x) ? ':id' : x).join('/');
 };
 const sitePaths = new Map(); // 'site|day' -> Set of paths seen today (the cap expires every UTC day)
 const pathKey = (site, path) => {
@@ -772,7 +781,7 @@ http.createServer((q, r) => {
   if (u.pathname == '/api/health') {
     let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return r.end(JSON.stringify({ ok: true, version: '0.16', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
+    return r.end(JSON.stringify({ ok: true, version: '0.16.1', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
   }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);
