@@ -152,6 +152,7 @@ if (weak(TOKEN) || weak(SECRET) || TOKEN === SECRET) {
 
 // ---- database ------------------------------------------------------------------
 const db = new DatabaseSync(process.env.DB || 'calcpulse.db');
+db.exec('pragma busy_timeout = ' + Number(process.env.BUSY_TIMEOUT_MS ?? 100)); // short wait for transient locks; the event loop is blocked meanwhile, so keep it small
 db.exec(`create table if not exists ev(
   id integer primary key, ts integer, site text, path text, name text,
   ref text, dev text, vid text, props text);
@@ -252,8 +253,11 @@ const vacuumIfFull = async (sync) => {
   checkDbSize();
 };
 let logged = {};
+let maintainFailed = 0;
 const maintain = first => {
-  purgeOld(); evictOldest(); compactRefs(); compactPaths(); eraseOldIds(); vacuumIfFull(first);
+  // A locked or failing database must skip this cycle, never end the process.
+  try { purgeOld(); evictOldest(); compactRefs(); compactPaths(); eraseOldIds(); vacuumIfFull(first).catch(e => console.error('vacuum failed:', e.message)); }
+  catch (e) { maintainFailed++; C.maintainFailed = maintainFailed; console.error('maintenance skipped this cycle:', e.code || e.message); }
   const delta = {};
   for (const k of Object.keys(C)) if (C[k] != (logged[k] || 0) && k != 'maxStatsMs') delta[k] = C[k] - (logged[k] || 0);
   if (Object.keys(delta).length) console.error('since last run: ' + JSON.stringify(delta));
@@ -707,7 +711,7 @@ http.createServer((q, r) => {
   if (u.pathname == '/api/health') {
     let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return r.end(JSON.stringify({ ok: true, version: '0.14', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
+    return r.end(JSON.stringify({ ok: true, version: '0.15', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
   }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);

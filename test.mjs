@@ -518,5 +518,16 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  check('PATH_ALLOW keeps only listed prefixes, everything else becomes /(other)',pr,['/(other)','/loan-calculator','/mortgage/x']);
  pl.kill()}
 
+{const dm='/tmp/cp-test-maint-'+Date.now()+'.db';
+ const pm=await boot(8159,{...SEC,MAINTAIN_SECONDS:'1',BUSY_TIMEOUT_MS:'0'},dm);
+ const lk=new DatabaseSync(dm);lk.exec('begin exclusive');
+ await sleep(2600); // two or more hourly-job runs (shortened to 1 s) while another process holds the write lock
+ const alive=await fetch('http://127.0.0.1:8159/api/health',{headers:H}).then(r=>r.status).catch(()=>0);
+ check('maintenance under an external write lock: the process stays up',alive,200);
+ lk.exec('rollback');lk.close();await sleep(1500);
+ const hz=await (await fetch('http://127.0.0.1:8159/api/health',{headers:H})).json();
+ check('the skipped cycles are counted and later cycles succeed again',[hz.counters.maintainFailed>=1,hz.version],[true,'0.15']);
+ pm.kill()}
+
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);
