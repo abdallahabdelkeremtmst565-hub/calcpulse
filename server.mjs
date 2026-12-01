@@ -163,6 +163,7 @@ db.exec(`create table if not exists ev(
   create index if not exists i1 on ev(site, ts);
   create index if not exists i2 on ev(site, name, ts);
   create index if not exists i3 on ev(site, ref);`);
+try { db.exec('alter table ev add column cc text') } catch (e) { if (/locked|busy/i.test(String(e.message))) throw e; } // optional 2-letter country, added in v0.16
 try { db.exec('alter table ev add column vis text') } catch (e) { if (/locked|busy/i.test(String(e.message))) throw e; } // visit id hash, added in v0.5 (fails harmlessly when it exists)
 } catch (e) {
   console.error('Cannot start: the database ' + (process.env.DB || 'calcpulse.db') + ' could not be opened for writing (' + (e.message || e) + '). Another process (a backup, a shell, a second CalcPulse) may be holding it; stop that and start again.');
@@ -274,6 +275,14 @@ const maintain = first => {
 };
 
 // ---- rate limiting (in memory, per process) -------------------------------------
+// Optional country: only when COUNTRY_HEADER names a header your own proxy/CDN sets (for example
+// CF-IPCountry) and the request carries the proxy secret. Stored as a 2-letter code, never the IP.
+const COUNTRY_HEADER = (process.env.COUNTRY_HEADER || '').toLowerCase();
+const countryOf = q => {
+  if (!COUNTRY_HEADER || !fromProxy(q)) return null;
+  const v = String(q.headers[COUNTRY_HEADER] || '').trim().toUpperCase();
+  return /^[A-Z]{2}$/.test(v) && v != 'XX' && v != 'T1' ? v : null;
+};
 const fromProxy = q => {
   if (!TRUST_PROXY) return false;
   const a = Buffer.from(String(q.headers['x-proxy-secret'] || '')), b = Buffer.from(PROXY_SECRET);
@@ -416,7 +425,7 @@ const SEC_HEADERS = {
 //   - 4 KB body cap, per-address rate limit, field allowlists, ranges for numbers
 //   - no IP, user agent or free text stored
 // For a determined forger, rate-limit at the proxy or CDN and watch for outliers.
-const INS = db.prepare('insert into ev(ts, site, path, name, ref, dev, vid, props, vis) values(?,?,?,?,?,?,?,?,?)');
+const INS = db.prepare('insert into ev(ts, site, path, name, ref, dev, vid, props, vis, cc) values(?,?,?,?,?,?,?,?,?,?)');
 let queue = [], flushing = false;
 const done = (r, ok) => {
   if (ok) r.writeHead(204, { 'access-control-allow-origin': '*' });
@@ -505,7 +514,7 @@ function handleEvent(q, r) {
         }
       }
       const props = Object.keys(P).length ? JSON.stringify(P) : null;
-      row = [Date.now(), site, path, j.n, refKey(site, ref || '(direct)'), Number(j.w) < 640 ? 'mobile' : 'desktop', vid, props, vis];
+      row = [Date.now(), site, path, j.n, refKey(site, ref || '(direct)'), Number(j.w) < 640 ? 'mobile' : 'desktop', vid, props, vis, countryOf(q)];
     } catch (e) {}
     if (limitedSite) { r.writeHead(429, { 'retry-after': '60' }); return r.end(); }
     // Invalid or filtered events get 204 (nothing to retry). A failed database
@@ -665,6 +674,42 @@ function handleStats(q, r, u) {
 }
 
 // ---- CSV export (raw events for one site) -------------------------------------------
+// ---- stable export contract for the tool suite: calcpulse-events/1 -----------------------------
+// Columns, in this order, never renamed or reordered within contract 1:
+//   session_id  pseudonymous visitor-day id (keyed hash of the stored daily id; changes every UTC day)
+//   event       pageview, calc_start, calc_result, cta_click, ...
+//   path        as stored (already redacted/allow-listed at intake)
+//   ts          UTC ISO 8601 with milliseconds
+//   country     2-letter code when COUNTRY_HEADER is configured, else empty (CSV) / null (JSON)
+// Only events inside the visitor-id retention window with a live id are exported.
+const EXPORT_COLUMNS = ['session_id', 'event', 'path', 'ts', 'country'];
+function handleEventExport(q, r, u) {
+  const p = u.searchParams, s = p.get('site') || '';
+  const bad = (code, msg) => { r.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); r.end(JSON.stringify({ error: msg })); };
+  if (!/^[\w.-]{1,60}$/.test(s)) return bad(400, 'site is required');
+  const format = p.get('format') || 'csv';
+  if (format != 'csv' && format != 'json') return bad(400, 'format must be csv or json');
+  const t = k => { const v = p.get(k); if (v == null || v === '') return null; const n = /^\d+$/.test(v) ? Number(v) : Date.parse(v); return Number.isFinite(n) ? n : NaN; };
+  const from = t('from'), to = t('to'), after = Number(p.get('cursor') || 0);
+  if (Number.isNaN(from) || Number.isNaN(to) || !Number.isInteger(after) || after < 0) return bad(400, 'from/to must be ISO dates or milliseconds, cursor a number');
+  const cap = Number(process.env.EXPORT_MAX_ROWS || 200000);
+  const limit = Math.min(cap, Math.max(1, Number(p.get('limit') || 10000) || 10000));
+  const live = Date.now() - VID_RETENTION_DAYS * 864e5;
+  const rows = db.prepare("select id, ts, name, path, vid, cc from ev where site=? and id>? and ts>=? and ts<=? and vid is not null and vid not like 'erased-%' order by id limit ?")
+    .all(s, after, Math.max(from ?? 0, live), to ?? Date.now() + 864e5, limit + 1);
+  const more = rows.length > limit; if (more) rows.pop();
+  const sid = v => crypto.createHmac('sha256', SECRET).update('export|' + v).digest('hex').slice(0, 16);
+  const out = rows.map(x => ({ session_id: sid(x.vid), event: x.name, path: x.path, ts: new Date(x.ts).toISOString(), country: x.cc || null }));
+  const next = more ? rows[rows.length - 1].id : null;
+  const h = { 'cache-control': 'no-store', 'x-export-contract': 'calcpulse-events/1', ...(next ? { 'x-next-cursor': String(next) } : {}) };
+  if (format == 'json') {
+    r.writeHead(200, { 'content-type': 'application/json', ...h });
+    return r.end(JSON.stringify({ contract: 'calcpulse-events/1', columns: EXPORT_COLUMNS, site: s, count: out.length, next_cursor: next, rows: out }));
+  }
+  const cell = v => { v = String(v ?? ''); if (/^[=+\-@\t\r]/.test(v)) v = "'" + v; return '"' + v.replace(/"/g, '""') + '"'; };
+  r.writeHead(200, { 'content-type': 'text/csv', 'content-disposition': 'attachment; filename=calcpulse-events-' + s + '.csv', ...h });
+  r.end(EXPORT_COLUMNS.join(',') + '\n' + out.map(x => EXPORT_COLUMNS.map(c => cell(x[c])).join(',')).join('\n') + (out.length ? '\n' : ''));
+}
 function handleExport(q, r, u) {
   const s = u.searchParams.get('site') || '';
   // Streamed in chunks of 5,000 rows, at most EXPORT_MAX_ROWS (default 200,000), so a
@@ -719,7 +764,7 @@ const sendStatic = (q, r, name, type, extra = {}) => {
 http.createServer((q, r) => {
   for (const [k, v] of Object.entries(SEC_HEADERS)) r.setHeader(k, v); // every response, including 404, 429, 403
   const u = new URL(q.url, 'http://x');
-  if (u.pathname == '/api/stats' || u.pathname == '/export.csv' || u.pathname == '/api/health') {
+  if (u.pathname == '/api/stats' || u.pathname == '/export.csv' || u.pathname == '/api/export/events' || u.pathname == '/api/health') {
     if (!authed(q)) { r.writeHead(401, { 'content-type': 'text/plain', ...SEC_HEADERS }); return r.end('token required'); }
   }
   if (u.pathname == '/t.js') return sendStatic(q, r, 'tracker.js', 'text/javascript', { 'access-control-allow-origin': '*' });
@@ -727,10 +772,11 @@ http.createServer((q, r) => {
   if (u.pathname == '/api/health') {
     let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return r.end(JSON.stringify({ ok: true, version: '0.15.3', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
+    return r.end(JSON.stringify({ ok: true, version: '0.16', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
   }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);
+  if (u.pathname == '/api/export/events') return handleEventExport(q, r, u);
   if (u.pathname == '/dash.js' || u.pathname == '/dash.css')
     return sendStatic(q, r, u.pathname.slice(1), u.pathname.endsWith('js') ? 'text/javascript' : 'text/css', SEC_HEADERS);
   if (u.pathname == '/') {

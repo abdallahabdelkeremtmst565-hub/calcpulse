@@ -530,7 +530,7 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  check('maintenance under an external write lock: the process stays up',alive,200);
  lk.exec('rollback');lk.close();await sleep(1500);
  const hz=await (await fetch('http://127.0.0.1:8159/api/health',{headers:H})).json();
- check('the skipped cycles are counted and later cycles succeed again',[hz.counters.maintainFailed>=1,hz.version.startsWith('0.15')],[true,true]);
+ check('the skipped cycles are counted and later cycles succeed again',[hz.counters.maintainFailed>=1,hz.version.startsWith('0.')],[true,true]);
  pm.kill()}
 
 {const cwd='/tmp/cp-cwd-'+Date.now();fs.mkdirSync(cwd);
@@ -554,6 +554,29 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  const up=await fetch('http://127.0.0.1:8156/api/health',{headers:H}).then(r=>r.status).catch(()=>0);
  check('a lock released within the wait: the server starts normally',up,200);
  pr.kill()}
+
+// ---- v0.16: export contract calcpulse-events/1
+{const dbx='/tmp/cp-test-export-'+Date.now()+'.db';
+ const px=await boot(8155,{...SEC,TRUST_PROXY:'1',PROXY_SECRET:GPX,COUNTRY_HEADER:'cf-ipcountry',RATE_PER_MIN:'1000'},dbx);
+ const ex=(ip,u,n,cc)=>fetch('http://127.0.0.1:8155/e',{method:'POST',headers:{...PX,'x-forwarded-for':ip,'user-agent':'t',...(cc?{'cf-ipcountry':cc}:{})},body:JSON.stringify({s:'ex',w:1200,u,n,i:'e0000001'})});
+ await ex('5.5.5.5','/orders/123456789/x','pageview','eg');await ex('5.5.5.5','/loan','calc_start','eg');await ex('5.5.5.6','/loan','pageview');await ex('5.5.5.7','/loan','pageview','xx');
+ await sleep(300);
+ {const d=new DatabaseSync(dbx); // rows the export must never return: an erased id and an id past the retention window
+  const ins=d.prepare('insert into ev(ts,site,path,name,ref,dev,vid,props,vis) values(?,?,?,?,?,?,?,?,?)');
+  ins.run(Date.now(),'ex','/loan','pageview','(direct)','desktop','erased-77',null,null);
+  ins.run(Date.now()-30*864e5,'ex','/loan','pageview','(direct)','desktop','oldvid1234567890',null,null);d.close()}
+ const J=await (await fetch('http://127.0.0.1:8155/api/export/events?site=ex&format=json',{headers:H})).json();
+ const sidsOk=J.rows.every(x=>/^[0-9a-f]{16}$/.test(x.session_id));
+ check('export contract: columns, 4 live events only (erased and out-of-window rows excluded), redacted path, pseudonymous ids',[J.contract,J.columns,J.count,J.rows[0].path,sidsOk],['calcpulse-events/1',['session_id','event','path','ts','country'],4,'/orders/:id/x',true]);
+ check('export: same visitor shares a session_id, another visitor differs; country only when the proxy sent a valid code',[J.rows[0].session_id==J.rows[1].session_id,J.rows[0].session_id!=J.rows[2].session_id,J.rows.map(x=>x.country)],[true,true,['EG','EG',null,null]]);
+ check('export: ts is UTC ISO 8601 and events keep their order',[/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(J.rows[0].ts),J.rows.map(x=>x.event)],[true,['pageview','calc_start','pageview','pageview']]);
+ const C=await fetch('http://127.0.0.1:8155/api/export/events?site=ex',{headers:H});const ct=await C.text();
+ check('export CSV: exact header, quoted cells, contract header',[ct.split('\n')[0],ct.trim().split('\n').length,C.headers.get('x-export-contract'),C.headers.get('content-type')],['session_id,event,path,ts,country',5,'calcpulse-events/1','text/csv']);
+ const P1=await (await fetch('http://127.0.0.1:8155/api/export/events?site=ex&format=json&limit=3',{headers:H})).json();
+ const P2=await (await fetch('http://127.0.0.1:8155/api/export/events?site=ex&format=json&limit=3&cursor='+P1.next_cursor,{headers:H})).json();
+ check('export pagination: cursor continues without overlap or gaps',[P1.count,P1.next_cursor!=null,P2.count,P2.next_cursor],[3,true,1,null]);
+ check('export requires the token and a site',[(await fetch('http://127.0.0.1:8155/api/export/events?site=ex')).status,(await fetch('http://127.0.0.1:8155/api/export/events',{headers:H})).status,(await fetch('http://127.0.0.1:8155/api/export/events?site=ex&format=xml',{headers:H})).status],[401,400,400]);
+ px.kill()}
 
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);
