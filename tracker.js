@@ -29,8 +29,11 @@
 
   // Umami bridge: sites already calling umami.track(...) send the same events to
   // CalcPulse. Both script orders work, including a late replacement:
-  //  - CalcPulse first: window.umami is our bridge. The real Umami v2 script only
-  //    assigns window.umami when it is missing, so it keeps ours.
+  //  - CalcPulse first: no stub is installed while the page is parsing, so the real Umami v2
+  //    script (which only assigns window.umami when it is missing) installs itself and we wrap it
+  //    through the setter: both receive umami.track. If no Umami shows up, a stub answers
+  //    umami.track after parsing (after load when a data-website-id script tag exists).
+  //    Limit: a call to umami.track before Umami has loaded fails, as it would without CalcPulse.
   //  - Umami first: we wrap its track so every call reaches Umami AND CalcPulse.
   //  - Late replacement (any script that assigns window.umami later): a property
   //    setter bridges the new object the moment it is assigned, so no event can
@@ -51,7 +54,13 @@
     u.track = t;
     return u;
   }
-  function bridge() { uobj = bridgeInto(window.umami); window.umami = uobj; }
+  // Stub: used when no Umami ever shows up, so umami.track(...) calls still reach CalcPulse.
+  // It is installed late (see below) because the real Umami v2 script keeps any existing
+  // window.umami, and a stub installed first would stop it from ever sending its own events.
+  function bridge(stub) {
+    if (!window.umami && !stub) return;
+    uobj = bridgeInto(window.umami); window.umami = uobj;
+  }
   var accessor = false;
   try {
     Object.defineProperty(window, 'umami', {
@@ -62,9 +71,18 @@
     });
     accessor = true;
   } catch (e) {}
-  bridge();
-  window.addEventListener('load', bridge);
-  if (!accessor) for (var ms of [250, 1000, 3000]) setTimeout(bridge, ms);
+  var late = accessor && document.readyState === 'loading';
+  bridge(!late);
+  if (late) {
+    // Page still parsing: let a later Umami script load first. Without an Umami script tag the stub
+    // goes in once parsing ends; with one (it may be async) it goes in on load, if Umami never came.
+    var stubIn = function () { bridge(true); };
+    document.addEventListener('DOMContentLoaded', function () {
+      if (document.querySelector('script[data-website-id]')) window.addEventListener('load', stubIn); else stubIn();
+    });
+  }
+  window.addEventListener('load', function () { bridge(true); });
+  if (!accessor) for (var ms of [250, 1000, 3000]) setTimeout(bridge, ms, true);
 
   send('pageview');
 

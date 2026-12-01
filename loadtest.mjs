@@ -4,7 +4,7 @@ import {spawn} from 'node:child_process';import fs from 'node:fs';import crypto 
 const TOK=crypto.randomBytes(24).toString('hex'),SEC=crypto.randomBytes(24).toString('hex'),PORT=8096,U='http://127.0.0.1:'+PORT;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const DB='/tmp/load-cp-'+Date.now()+'.db';
-const srv=spawn('node',['--no-warnings',new URL('./server.mjs',import.meta.url).pathname],{cwd:new URL('.',import.meta.url).pathname,env:{...process.env,TOKEN:TOK,SECRET:SEC,PORT:String(PORT),DB,RATE_PER_MIN:'10000000',SITE_RATE_PER_MIN:'10000000',MAX_EVENTS_PER_SITE_DAY:'100000000',MAX_EVENTS_PER_VISITOR_DAY:'0',IP_SHARE_PCT:'100',STATS_CACHE_SECONDS:process.env.CACHE||'30',ALLOW_BOTS:'1'},stdio:'ignore'});
+const srv=spawn('node',['--no-warnings',new URL('./server.mjs',import.meta.url).pathname],{cwd:new URL('.',import.meta.url).pathname,env:{...process.env,TOKEN:TOK,SECRET:SEC,PORT:String(PORT),DB,RATE_PER_MIN:'10000000',SITE_RATE_PER_MIN:'10000000',MAX_EVENTS_PER_SITE_DAY:'100000000',MAX_EVENTS_PER_VISITOR_DAY:'0',PATH_ALLOW:'*',IP_SHARE_PCT:'100',STATS_CACHE_SECONDS:process.env.CACHE||'30',ALLOW_BOTS:'1'},stdio:'ignore'});
 await sleep(1500);
 const rss=()=>{try{return +fs.readFileSync('/proc/'+srv.pid+'/status','utf8').match(/VmRSS:\s+(\d+)/)[1]/1024}catch{return -1}};
 const cpu=()=>{const s=fs.readFileSync('/proc/'+srv.pid+'/stat','utf8').split(' ');return (+s[13]+ +s[14])/100};

@@ -78,7 +78,7 @@ def cmd_seed():
     print('seeded demo rows:', n1, 'perf rows:', n2)
 
 def start_server():
-    env = dict(os.environ, TOKEN=TOK, SECRET=SEC, PORT=str(PORT), DB=DB, STATS_CACHE_SECONDS='0')
+    env = dict(os.environ, TOKEN=TOK, SECRET=SEC, PORT=str(PORT), DB=DB, STATS_CACHE_SECONDS='0', PATH_ALLOW='*', MAX_EVENTS_PER_VISITOR_DAY='0')
     p = subprocess.Popen(['node', '--no-warnings', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'server.mjs')],
                          env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          cwd=os.path.dirname(os.path.abspath(__file__)))

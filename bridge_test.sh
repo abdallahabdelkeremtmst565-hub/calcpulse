@@ -14,10 +14,10 @@
 #           fails if the file changes, so no network is needed and a refresh is deliberate)
 # Every page must deliver pageview, calc_start and calc_result to CalcPulse.
 # Pages B, C and D must deliver the tracked event to Umami exactly once. Page A
-# is the documented limitation: the real Umami v2 keeps an existing window.umami,
-# so with CalcPulse first, umami.track reaches CalcPulse but NOT Umami's collector
-# (asserted here as exactly 0 so a change in that behavior is noticed). Load
-# Umami first if you need both. Exits 1 with a report when any event is missing. Runs in CI
+# now delivers to both (no stub while parsing, so the real Umami v2 installs itself and is wrapped),
+# as asserted below.
+# Pages A and E (CalcPulse first) must deliver to Umami exactly once; a change is noticed.
+# Exits 1 with a report when any event is missing. Runs in CI
 # (ubuntu-latest ships google-chrome, node, python3, openssl). Usage: sh bridge_test.sh
 set -e
 D=$(mktemp -d)
@@ -75,7 +75,7 @@ $INPUT
 $SCRIPT
 HTML
 (cd "$D" && python3 -m http.server 8085 --bind 127.0.0.1 >/dev/null 2>&1) & STATIC=$!
-DB="$D/db" PORT=8090 ALLOW_BOTS=1 TOKEN=$(openssl rand -hex 24) SECRET=$(openssl rand -hex 24) node --no-warnings server.mjs >/dev/null 2>&1 & SRV=$!
+DB="$D/db" PORT=8090 PATH_ALLOW='*' ALLOW_BOTS=1 TOKEN=$(openssl rand -hex 24) SECRET=$(openssl rand -hex 24) node --no-warnings server.mjs >/dev/null 2>&1 & SRV=$!
 ULOG="$D/umami.log" node --no-warnings --input-type=module -e "
 import http from 'node:http';import fs from 'node:fs';
 http.createServer((q,r)=>{let b='';q.on('data',c=>b+=c);q.on('end',()=>{
@@ -97,10 +97,10 @@ for (const site of ['bridge-a','bridge-b','bridge-c','bridge-d','bridge-e','brid
   console.log(site,'-> calcpulse',JSON.stringify(have),missing.length?'NOT EXACTLY ONE of: '+missing:'ok (exactly one each)');
   if (missing.length) bad=1;
 }
-const WANT_E=0; // real release, CalcPulse first: umami.track stays with CalcPulse (the documented limit); Umami still sends its own pageview
+const WANT_E=1; // real release, CalcPulse first: both receive umami.track
 const um=fs.existsSync(process.env.ULOG)?fs.readFileSync(process.env.ULOG,'utf8').trim().split('\n').filter(Boolean):[];
 console.log('umami collector got:',JSON.stringify(um));
-for (const [site,want] of [['bridge-a',0],['bridge-b',1],['bridge-c',1],['bridge-d',1],['bridge-e',WANT_E],['bridge-f',1]]) {
+for (const [site,want] of [['bridge-a',1],['bridge-b',1],['bridge-c',1],['bridge-d',1],['bridge-e',WANT_E],['bridge-f',1]]) {
   const n=um.filter(l=>l==site+' calculator-result').length;
   console.log(site,'-> umami',n==want?'ok ('+n+' delivery, as documented)':'WRONG: '+n+' deliveries, want '+want);
   if (n!=want) bad=1;

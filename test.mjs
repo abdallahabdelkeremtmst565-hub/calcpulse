@@ -3,7 +3,7 @@ import {spawn,spawnSync} from 'node:child_process';import fs from 'node:fs';impo
 const R=[];const check=(n,a,b)=>R.push([n,a,b]);const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 import crypto from 'node:crypto';
 // Fresh random credentials every run: no secret literals live in the repo.
-const SEC={TOKEN:crypto.randomBytes(24).toString('hex'),SECRET:crypto.randomBytes(24).toString('hex'),MAX_EVENTS_PER_VISITOR_DAY:'0'};
+const SEC={TOKEN:crypto.randomBytes(24).toString('hex'),SECRET:crypto.randomBytes(24).toString('hex'),MAX_EVENTS_PER_VISITOR_DAY:'0',PATH_ALLOW:'*'};
 const boot=async(port,env,db)=>{const p=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:String(port),STATS_CACHE_SECONDS:'0',DB:db||'/tmp/cp-test-'+port+'-'+Date.now()+'.db',...env},stdio:['ignore','ignore','ignore']});await sleep(1200);return p};
 const GPX=crypto.randomBytes(16).toString('hex'),PX={'x-proxy-secret':GPX};
 const H={authorization:'Bearer '+SEC.TOKEN};
@@ -260,13 +260,13 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  const gold=await (await fetch(G+'/api/stats?site=gold',{headers:H})).json();pgold.kill();
  gold.series=gold.series.map(({d,...rest})=>rest); // dates depend on the day the test runs
  const expected={intake:'unverified-browser-events',tot:{pv:7,visitors:7,uniq:7},signals:{resultsWithoutStart:0,heavyVisitors:0,heavyThreshold:100,clicksWindow:1,clicksFromHeavy:0,refused:{visitorCap:0,dailyCap:0,perAddressShare:0,rateLimited:0,siteRateLimited:0,unknownSites:0,rejectedOrigins:0,writeFailures:0}},series:[{pv:7,calcs:3}],
-  pages:[{path:'/calc',n:6,v:6,w:6,start:4,calcs:3,clicks:1,use:50,calc:true,rev:0.5,rpk:83.33},{path:'/other',n:1,v:1,w:1,start:0,calcs:0,clicks:0,use:0,calc:false,rev:0,rpk:0}],
+  pages:[{path:'/calc',n:6,v:6,w:6,start:4,calcs:3,clicks:1,use:50,calc:true,clicksW:1,clicksF:1,rev:0.5,revF:0.5,rpk:83.33,rpkF:83.33},{path:'/other',n:1,v:1,w:1,start:0,calcs:0,clicks:0,use:0,calc:false,clicksW:0,clicksF:0,rev:0,revF:0,rpk:0,rpkF:0}],
   src:[{ref:'(direct)',n:1,calcs:0,use:0,clicks:1},{ref:'bing.com',n:3,calcs:0,use:0,clicks:0},{ref:'google.com',n:3,calcs:3,use:100,clicks:0}],
   dev:[{dev:'desktop',n:4,w:4,c:2},{dev:'mobile',n:3,w:3,c:1}],
   buckets:[{path:'/calc',props:'{"balance":"5000+"}',n:3}],
   fields:[{path:'/other',f:'rate',n:1}],
   f:{pv:7,start:4,res:3,cta:1},
-  ins:[{t:'good',m:'/calc earns the most from offer clicks: $0.5 estimated (all-time), $83.33 estimated per 1,000 visitors in the last 7 day(s). Keep the offer slot here.'},{t:'warn',m:'Mobile finishes calculations 33% less than desktop. Test the calculator on a phone.'},{t:'warn',m:'Most people quit at field "rate" on /other (1 exits). Simplify or add a hint there.'}],
+  ins:[{t:'good',m:'/calc earns the most from offer clicks: $0.5 estimated in the last 7 day(s) ($0.5 with suspicious visitors left out), $83.33 estimated per 1,000 visitors over the same days. Keep the offer slot here.'},{t:'warn',m:'Mobile finishes calculations 33% less than desktop. Test the calculator on a phone.'},{t:'warn',m:'Most people quit at field "rate" on /other (1 exits). Simplify or add a hint there.'}],
   cpc:0.5,idwin:7,partial:false,flood:false};
  check('golden: stats output for a fixed dataset is unchanged',gold,expected)}
 
@@ -312,7 +312,7 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  ph.kill()}
 
 // ---- referrer flood: 4,000 distinct referrers must neither slow the stats nor grow the source table
-{const pf=await boot(8181,{...SEC,RATE_PER_MIN:'100000',MAX_REFS_PER_DAY:'200',MAX_EVENTS_PER_SITE_DAY:'10000000'});
+{const pf=await boot(8181,{...SEC,RATE_PER_MIN:'100000',MAX_REFS_PER_DAY:'200',MAX_EVENTS_PER_SITE_DAY:'10000000',SITE_RATE_PER_MIN:'100000'});
  for(let b=0;b<40;b++)await Promise.all(Array.from({length:100},(_,k)=>fetch('http://127.0.0.1:8181/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'fl',u:'/',n:'pageview',r:'https://r'+(b*100+k)+'.example/'})})));
  await sleep(300);
  const t0=Date.now(),fs_=await (await fetch('http://127.0.0.1:8181/api/stats?site=fl',{headers:H})).json(),ms_=Date.now()-t0;
@@ -658,7 +658,7 @@ for(const sd of ['1','0']){
 }
 
 // ---- v0.18: status header on by default (also on 403/413), first-segment path default, clicks from suspicious visitors
-{const pd=await boot(8144,{...SEC,ORIGINS:'https://ok.example',SUSPECT_EVENTS_PER_VISITOR:'3',CPC:'1'});
+{const pd=await boot(8144,{...SEC,PATH_DEPTH:'1',ORIGINS:'https://ok.example',SUSPECT_EVENTS_PER_VISITOR:'3',CPC:'1'});
  const P=(b,h={})=>fetch('http://127.0.0.1:8144/e',{method:'POST',headers:{'user-agent':'t',origin:'https://ok.example',...h},body:typeof b=='string'?b:JSON.stringify(b)});
  const bad=await P({s:'dd',u:'/x',n:'pageview'},{origin:'https://evil.example'});
  const big=await P('{"s":"dd","pad":"'+'a'.repeat(20000)+'"}');
@@ -668,9 +668,25 @@ for(const sd of ['1','0']){
  await sleep(300);
  const sd=await (await fetch('http://127.0.0.1:8144/api/stats?site=dd',{headers:H})).json();pd.kill();
  check('status header is on by default, including early 403 and 413 drops',[bad.status,bad.headers.get('x-calcpulse-event'),big.status,big.headers.get('x-calcpulse-event'),ok.headers.get('x-calcpulse-event')],[403,'dropped; reason=origin',413,'dropped; reason=too-large','stored']);
- check('without PATH_ALLOW only the first path segment is stored',sd.pages.map(p=>p.path).filter(x=>x.startsWith('/users')),['/users']);
+ check('PATH_ALLOW=* with PATH_DEPTH=1 keeps only the first segment',sd.pages.map(p=>p.path).filter(x=>x.startsWith('/users')),['/users']);
  check('clicks from suspicious visitors are reported separately',[sd.signals.clicksWindow,sd.signals.clicksFromHeavy],[5,4]);
+ // Run the real dash.js against that payload with a stub page and read what it would display.
+ {const els={};const mk=()=>new Proxy({innerHTML:'',textContent:'',style:{},insertAdjacentHTML(_,h){this.innerHTML+=h},querySelector:()=>mk()},{get:(o,k)=>k in o?o[k]:(typeof k=='string'?()=>mk():undefined),set:(o,k,v)=>(o[k]=v,true)});
+  const G={site:mk(),document:{getElementById:id=>els[id]??=mk(),querySelector:()=>mk(),createElement:()=>mk(),body:mk(),addEventListener(){},createTreeWalker:()=>({nextNode:()=>null})},sessionStorage:{getItem:()=>'x',setItem(){}},location:{search:'?site=dd'},fetch:async()=>({status:200,json:async()=>sd}),NodeFilter:{SHOW_TEXT:4},setTimeout:()=>0};
+  new Function('G','with(G){'+fs.readFileSync('dash.js','utf8')+'}')(G);
+  await sleep(50);
+  const strip=h=>h.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ');
+  const kp=strip(els.k.innerHTML),tb=strip(els.p.innerHTML);
+  check('dashboard shows gross and filtered earnings over the same window (cards and table)',[/Offer earnings \(estimate\)/.test(kp),/≈ \$5\.00 Offer earnings \(estimate\) all clicks, last 7 day/.test(kp),/≈ \$1\.00 Same, minus suspicious visitors last 7 day/.test(kp),/Clicks \(window\)/.test(tb),/\/users 1 0 0 n\/a 5 \$5 est\. \$1 est\./.test(tb)||tb],[true,true,true,true,true]);
+ }
 }
 
+// ---- v0.19: PATH_ALLOW is required to store any path
+{const pn0=await boot(8143,{...SEC,PATH_ALLOW:''});
+ for(const u of ['/loan','/users/jane/loans'])await fetch('http://127.0.0.1:8143/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'np',u,n:'pageview'})});
+ await sleep(300);
+ const sn=await (await fetch('http://127.0.0.1:8143/api/stats?site=np',{headers:H})).json();pn0.kill();
+ check('without PATH_ALLOW no path is stored: every page is counted as /(other)',[sn.pages.map(p=>p.path),sn.pages[0].n],[['/(other)'],2]);
+}
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);

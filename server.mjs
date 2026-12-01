@@ -62,14 +62,17 @@ const MAX_SITES = Number(process.env.MAX_SITES || 50);
 const MAX_REFS = Number(process.env.MAX_REFS_PER_DAY || 200);
 const MAX_FUNNEL_ROWS = Number(process.env.MAX_FUNNEL_ROWS || 200000); // newest in-window funnel events read per stats call
 const MAX_PATHS = Number(process.env.MAX_PATHS || 200);               // distinct page paths per site; the rest become '/(other)'
-const MAX_EVENTS_DAY = Number(process.env.MAX_EVENTS_PER_SITE_DAY || 50000); // events stored per site per UTC day
+const MAX_EVENTS_DAY = Number(process.env.MAX_EVENTS_PER_SITE_DAY || 20000); // events stored per site per UTC day
 // Per-site override of that cap: SITE_EVENT_CAPS=shop:500000,blog:10000
 const SITE_CAPS = Object.fromEntries((process.env.SITE_EVENT_CAPS || '').split(',').filter(Boolean).map(x => { const [k, v] = x.split(':'); return [k.trim(), Number(v)]; }).filter(([k, v]) => k && v > 0));
 const capFor = site => SITE_CAPS[site] ?? MAX_EVENTS_DAY;
 const MAX_DB_MB = Number(process.env.MAX_DB_MB || 512);              // intake pauses while the database file is larger
-const SITE_RATE = Number(process.env.SITE_RATE_PER_MIN || 6000);      // events per site per minute, all clients together
+const SITE_RATE = Number(process.env.SITE_RATE_PER_MIN || 3000);      // events per site per minute, all clients together
 const STATS_TTL = Number(process.env.STATS_CACHE_SECONDS ?? 30) * 1000; // 0 disables the stats cache
 let floodAt = 0; // last time a flood defence tripped (dropped, per-site limit, per-address share)
+import { monitorEventLoopDelay } from 'node:perf_hooks';
+// Event-loop delay since start (database calls run on this thread), shown in /api/health as loop_lag_ms.
+const loopLag = monitorEventLoopDelay({ resolution: 10 }); loopLag.enable();
 const C = { visitorCapped: 0, bots: 0, invalid: 0, pathsCompacted: 0, refsCapped: 0, pathsCapped: 0, refsCompacted: 0, vacuums: 0, ipCapped: 0, limited: 0, siteLimited: 0, rejectedSites: 0, rejectedOrigins: 0, dropped: 0, slowStats: 0, maxStatsMs: 0, failFast: 0};
 // Intake accepts up to 10x MAX_REFS_PER_DAY distinct hosts per day (a soft ceiling that
 // bounds growth); the hourly compaction (compactRefs) then keeps only the top
@@ -288,7 +291,7 @@ const vacuumIfFull = async (sync) => {
   finally { vacBusy = false; }
   checkDbSize();
 };
-if (!process.env.PATH_ALLOW) console.error('Notice: PATH_ALLOW is not set, so only the first path segment is stored (PATH_DEPTH, default 1). To keep specific deeper pages, list their prefixes (PATH_ALLOW=/loan,/mortgage).');
+if (!process.env.PATH_ALLOW) console.error('Notice: PATH_ALLOW is not set, so no page paths are stored: every page is counted as /(other). List the pages to keep (PATH_ALLOW=/loan,/mortgage), or set PATH_ALLOW=* to store all paths after redaction.');
 let logged = {};
 let maintainFailed = 0;
 const maintain = first => {
@@ -349,7 +352,10 @@ const release = site => pending.set(site, Math.max(0, (pending.get(site) || 1) -
 // Segments that look like that are stored as ':id' (set PATH_REDACT=0 to keep paths as sent).
 // PATH_ALLOW=/loan,/mortgage keeps only paths starting with one of those prefixes (the rest become '/(other)').
 const PATH_REDACT = process.env.PATH_REDACT !== '0';
-const PATH_ALLOW = process.env.PATH_ALLOW ? process.env.PATH_ALLOW.split(',').map(x => x.trim()).filter(Boolean) : null;
+// PATH_ALLOW is required to store any path: unset stores none (every page becomes '/(other)'); PATH_ALLOW=* keeps all paths
+// (pattern redaction still applies).
+const PATH_ALLOW_ALL = process.env.PATH_ALLOW === '*';
+const PATH_ALLOW = process.env.PATH_ALLOW && !PATH_ALLOW_ALL ? process.env.PATH_ALLOW.split(',').map(x => x.trim()).filter(Boolean) : null;
 // What counts as an id: an encoded @ ? # = & (an email or a query string hidden in the path),
 // 5+ digits, 1-6 letters then 3+ digits (ORD-12345, id98765), 16+ hex, a UUID, a 24+ character token (letters, digits, underscore) with a
 // digit, or an 8-23 character mix that switches between letters and digits 3+ times (a1b2c3d4e5).
@@ -358,12 +364,13 @@ const swaps = x => (x.match(/\d[a-z]|[a-z]\d/gi) || []).length;
 const idSeg = x => /%(40|25(40|3f|23|3d|26)|3f|23|3d|26)/i.test(x) || /^\d{5,}$/.test(x) || /^[a-z]{1,6}[-_]?\d{3,}$/i.test(x) || /^[0-9a-f]{16,}$/i.test(x) || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(x) || (/^\w{24,}$/.test(x) && /\d/.test(x)) || (/^[a-z0-9]{8,23}$/i.test(x) && swaps(x) >= 3);
 // Names cannot be recognized. PATH_MASK_AFTER=/users,/customers stores the segment after those prefixes as ':name'.
 const PATH_MASK_AFTER = process.env.PATH_MASK_AFTER ? process.env.PATH_MASK_AFTER.split(',').map(x => x.trim().replace(/^\/|\/$/g, '')).filter(Boolean) : [];
-// Without PATH_ALLOW only the first PATH_DEPTH segments (default 1) are kept, so /users/jane/loans is stored as /users. PATH_DEPTH=0 keeps full paths (redaction rules still apply).
-const PATH_DEPTH = Math.floor(numEnv('PATH_DEPTH', 1));
+// With PATH_ALLOW=* , PATH_DEPTH=1 would keep only the first segment (/users/jane/loans -> /users); default 0 keeps full paths.
+const PATH_DEPTH = Math.floor(numEnv('PATH_DEPTH', 0));
 const redactPath = p => {
   if (p === '/(other)') return p;
+  if (!PATH_ALLOW && !PATH_ALLOW_ALL) return '/(other)';
   if (PATH_ALLOW && !PATH_ALLOW.some(a => p === a || p.startsWith(a.endsWith('/') ? a : a + '/') || p.startsWith(a + '-'))) return '/(other)';
-  if (!PATH_ALLOW && PATH_DEPTH) p = '/' + p.split('/').filter(Boolean).slice(0, PATH_DEPTH).join('/');
+  if (PATH_ALLOW_ALL && PATH_DEPTH) p = '/' + p.split('/').filter(Boolean).slice(0, PATH_DEPTH).join('/');
   if (!PATH_REDACT) return p;
   const seg = p.split('/');
   return seg.map((x, i) => i > 0 && PATH_MASK_AFTER.includes(seg[i - 1]) && x ? ':name' : idSeg(x) ? ':id' : x).join('/');
@@ -606,9 +613,13 @@ function handleStats(q, r, u) {
   const allDays = dayRows(false).map(e => ({ d: e.d, pv: e.n }));
   const pv = g("select path, count(*) n, count(distinct case when " + LIVE + " then vid end) v from ev where site=? and name='pageview' group by path order by n desc limit 200");
   const cnt = n => Object.fromEntries(g("select path, count(*) n from ev where site=? and name='" + n + "' group by path").map(e => [e.path, e.n]));
+  const heavy = Math.floor(numEnv('SUSPECT_EVENTS_PER_VISITOR', 100)); // inlined into SQL below, so it must be a plain integer
   const ck = cnt('cta_click');
+  const HEAVYVIDS = "vid in (select vid from ev where site=? and " + LIVE + " group by vid having count(*) > " + heavy + ")";
   // Offer clicks inside the identifier window: the click base of the per-1,000-
   // visitors figure, so its window matches the visitor count it is divided by.
+  // Same window, suspicious visitors (over SUSPECT_EVENTS_PER_VISITOR events) removed.
+  const ckf = Object.fromEntries(g("select path, count(*) n from ev where site=? and name='cta_click' and " + LIVE + " and not " + HEAVYVIDS + " group by path", s).map(e => [e.path, e.n]));
   const ckw = Object.fromEntries(g("select path, count(*) n from ev where site=? and name='cta_click' and " + LIVE + " group by path").map(e => [e.path, e.n]));
   // Ordered funnel per visit, rolled up in SQL: every pageview opens a new visit for
   // that visitor and page; calc_start, calc_result and cta_click attach to the latest
@@ -662,8 +673,11 @@ function handleStats(q, r, u) {
     path: p.path, n: p.n, v: p.v, w: O(p.path).sess, start: O(p.path).start, calcs: O(p.path).res,
     clicks: ck[p.path] || 0, use: +(O(p.path).res / Math.max(O(p.path).sess, 1) * 100).toFixed(1),
     calc: O(p.path).start > 0,
-    rev: +((ck[p.path] || 0) * CPC).toFixed(2), // all-time clicks x CPC: an estimate, not income
-    rpk: p.v ? +((ckw[p.path] || 0) * CPC / p.v * 1000).toFixed(2) : 0, // windowed clicks / windowed visitors
+    // All four estimate figures use the same window as the visitor count (the last VID_RETENTION_DAYS days).
+    // The first pair counts every click, the second leaves out suspicious visitors. Estimates, not income.
+    clicksW: ckw[p.path] || 0, clicksF: ckf[p.path] || 0,
+    rev: +((ckw[p.path] || 0) * CPC).toFixed(2), revF: +((ckf[p.path] || 0) * CPC).toFixed(2),
+    rpk: p.v ? +((ckw[p.path] || 0) * CPC / p.v * 1000).toFixed(2) : 0, rpkF: p.v ? +((ckf[p.path] || 0) * CPC / p.v * 1000).toFixed(2) : 0,
   }));
   const fields = g("select path, json_extract(props,'$.field') f, count(*) n from ev where site=? and name='field_exit' group by path, f order by n desc limit 6");
   // Source figures without per-referrer queries: one grouped pass each (the old
@@ -690,7 +704,7 @@ function handleStats(q, r, u) {
   const ins = [];
   const wp = pages.filter(p => p.n >= 30 && p.w > 0 && p.calc); // windowed rates need windowed visits
   const bestRev = [...pages].sort((a, b) => b.rev - a.rev)[0];
-  if (bestRev && bestRev.rev > 0) ins.push({ t: 'good', m: `${bestRev.path} earns the most from offer clicks: $${bestRev.rev} estimated (all-time), $${bestRev.rpk} estimated per 1,000 visitors in the last ${VID_RETENTION_DAYS} day(s). Keep the offer slot here.` });
+  if (bestRev && bestRev.rev > 0) ins.push({ t: 'good', m: `${bestRev.path} earns the most from offer clicks: $${bestRev.rev} estimated in the last ${VID_RETENTION_DAYS} day(s) ($${bestRev.revF} with suspicious visitors left out), $${bestRev.rpk} estimated per 1,000 visitors over the same days. Keep the offer slot here.` });
   const worst = [...wp].sort((a, b) => a.use - b.use)[0];
   if (worst) ins.push({ t: 'warn', m: `${worst.path}: only ${worst.use}% of visitors finish a calculation. Check the form above the fold.` });
   const startDrop = [...wp].sort((a, b) => ((b.start - b.calcs) / Math.max(b.start, 1)) - ((a.start - a.calcs) / Math.max(a.start, 1)))[0];
@@ -711,7 +725,6 @@ function handleStats(q, r, u) {
   if (fields.length) ins.push({ t: 'warn', m: `Most people quit at field "${fields[0].f}" on ${fields[0].path} (${fields[0].n} exits). Simplify or add a hint there.` });
 
   // Signals of forged or odd events (inside the visitor-id window), plus what the intake refused since the server started.
-  const heavy = Math.floor(numEnv('SUSPECT_EVENTS_PER_VISITOR', 100)); // inlined into SQL below, so it must be a plain integer
   const signals = {
     resultsWithoutStart: g("select coalesce(sum(r), 0) n from (select sum(name='calc_result') r, sum(name='calc_start') st from ev where site=? and " + LIVE + " group by vid, path having st = 0 and r > 0)")[0].n,
     heavyVisitors: g("select count(*) n from (select vid from ev where site=? and " + LIVE + " group by vid having count(*) > " + heavy + ")")[0].n,
@@ -828,7 +841,7 @@ http.createServer((q, r) => {
   if (u.pathname == '/api/health') {
     let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return r.end(JSON.stringify({ ok: true, version: '0.18.0', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
+    return r.end(JSON.stringify({ ok: true, version: '0.19.0', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, loop_lag_ms: { p99: +(loopLag.percentile(99) / 1e6).toFixed(1), max: +(loopLag.max / 1e6).toFixed(1) }, counters: C }));
   }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);
