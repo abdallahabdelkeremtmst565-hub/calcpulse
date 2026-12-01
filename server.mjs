@@ -7,7 +7,7 @@ const bucket=(k,v)=>{v=Number(v);if(isNaN(v))return String(v);const e=[0,1e3,5e3
 const salt=()=>crypto.createHash('sha256').update('daily'+new Date().toISOString().slice(0,10)+(process.env.SECRET||'dev')).digest('hex');
 http.createServer((q,r)=>{const u=new URL(q.url,'http://x');
  if(u.pathname=='/t.js'){r.writeHead(200,{'content-type':'text/javascript','access-control-allow-origin':'*'});return r.end(fs.readFileSync('tracker.js'))}
- if(u.pathname=='/e'&&q.method=='POST'){let b='';q.on('data',c=>b+=c);q.on('end',()=>{try{const j=JSON.parse(b);
+ if(u.pathname=='/e'&&q.method=='POST'){let b='';q.on('data',c=>b+=c);q.on('end',()=>{try{if(/bot|crawl|spider|slurp|curl|wget|python-requests|headless|lighthouse|preview/i.test(q.headers['user-agent']||'')&&!process.env.ALLOW_BOTS){r.writeHead(204);return r.end()}const j=JSON.parse(b);
    // privacy: no IP/UA stored; visitor id = daily-rotating salted hash, never persisted raw
    const vid=crypto.createHash('sha256').update(salt()+(q.headers['x-forwarded-for']||q.socket.remoteAddress)+q.headers['user-agent']).digest('hex').slice(0,12);
    let ref='';try{ref=j.r?new URL(j.r).hostname:''}catch{}
