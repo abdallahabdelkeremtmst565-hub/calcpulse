@@ -607,5 +607,32 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  check('invalid BOOT_LOCK_WAIT_S / BUSY_TIMEOUT_MS fall back to defaults with a warning',[/BOOT_LOCK_WAIT_S="abc" is not a number/.test(pn.stderr),/BUSY_TIMEOUT_MS="-5" is not a number/.test(pn.stderr)],[true,true]);}
 check('dashboard script compiles (dash.js, tracker.js)',(()=>{try{new vm.Script(fs.readFileSync('dash.js','utf8'));new vm.Script(fs.readFileSync('tracker.js','utf8'));return true}catch(e){return String(e)}})(),true);
 
+// ---- v0.16.3: dropped events are distinguishable (X-CalcPulse-Event header and health counters)
+{const pd=await boot(8151,{...SEC,EVENT_STATUS_HEADER:'1',MAX_EVENTS_PER_SITE_DAY:'3',IP_SHARE_PCT:'100',SITES:'ds',RATE_PER_MIN:'1000'});
+ const st=async(b,ua='t')=>{const r=await fetch('http://127.0.0.1:8151/e',{method:'POST',headers:{'user-agent':ua},body:JSON.stringify(b)});return [r.status,r.headers.get('x-calcpulse-event')]};
+ const ok=[];for(let i=0;i<5;i++)ok.push(await st({s:'ds',u:'/',n:'pageview',i:'d'+i}));
+ check('cap: 3 stored, then dropped with the reason (still 204)',ok,[[204,'stored'],[204,'stored'],[204,'stored'],[204,'dropped; reason=daily-cap'],[204,'dropped; reason=daily-cap']]);
+ check('other refusals carry their reason: invalid event, unknown site, bot',[await st({s:'ds',u:'/',n:'nope'}),await st({s:'other',u:'/',n:'pageview'}),await st({s:'ds',u:'/',n:'pageview'},'Googlebot')],[[204,'dropped; reason=invalid'],[204,'dropped; reason=unknown-site'],[204,'dropped; reason=bot']]);
+ const hz=await (await fetch('http://127.0.0.1:8151/api/health',{headers:H})).json();
+ check('health counters tell the same story',[hz.counters.dropped,hz.counters.invalid,hz.counters.rejectedSites,hz.counters.bots],[2,1,1,1]);
+ pd.kill()}
+{const pn=await boot(8150,{...SEC,TRUST_PROXY:'1',PROXY_SECRET:GPX,EVENT_STATUS_HEADER:'1',RATE_PER_MIN:'2'});
+ const sn=(ip)=>fetch('http://127.0.0.1:8150/e',{method:'POST',headers:{...PX,'x-forwarded-for':ip,'user-agent':'t'},body:JSON.stringify({s:'rl',u:'/',n:'pageview',i:'r'+Math.random().toString(16).slice(2,10)})}).then(r=>[r.status,r.headers.get('x-calcpulse-event')]);
+ check('rate limit: 429 with its reason',[await sn('9.1.1.1'),await sn('9.1.1.1'),await sn('9.1.1.1')],[[204,'stored'],[204,'stored'],[429,'dropped; reason=rate-limit']]);
+ pn.kill()}
+{const pa=await boot(8149,{...SEC,TRUST_PROXY:'1',PROXY_SECRET:GPX,EVENT_STATUS_HEADER:'1',RATE_PER_MIN:'1000',MAX_EVENTS_PER_SITE_DAY:'100'});
+ const sa=()=>fetch('http://127.0.0.1:8149/e',{method:'POST',headers:{...PX,'x-forwarded-for':'9.2.2.2','user-agent':'t'},body:JSON.stringify({s:'as',u:'/',n:'pageview',i:'a'+Math.random().toString(16).slice(2,10)})}).then(r=>r.headers.get('x-calcpulse-event'));
+ const hs=[];for(let i=0;i<22;i++)hs.push(await sa());
+ check('address share (minimum 20 per address): 20 stored, then dropped with the reason',[hs.slice(0,20).every(x=>x=='stored'),hs[20],hs[21]],[true,'dropped; reason=address-share','dropped; reason=address-share']);
+ pa.kill()}
+{const dbl='/tmp/cp-test-lock2-'+Date.now()+'.db';
+ const pk=await boot(8148,{...SEC,EVENT_STATUS_HEADER:'1',WRITE_FAIL_PAUSE_S:'30',BUSY_TIMEOUT_MS:'0'},dbl);
+ const lk=new DatabaseSync(dbl);lk.exec('begin');lk.prepare('select count(*) from ev').get();
+ const sl=()=>fetch('http://127.0.0.1:8148/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'lk',u:'/',n:'pageview',i:'l'+Math.random().toString(16).slice(2,10)})}).then(r=>[r.status,r.headers.get('x-calcpulse-event')]);
+ const a=await sl(),b=await sl();
+ lk.exec('rollback');lk.close();
+ check('lock/disk failure: the failing write says failed (500), later events say intake-paused',[a,b],[[500,'failed'],[204,'dropped; reason=intake-paused']]);
+ pk.kill()}
+
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);

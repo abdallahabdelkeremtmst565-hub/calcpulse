@@ -70,7 +70,7 @@ const MAX_DB_MB = Number(process.env.MAX_DB_MB || 512);              // intake p
 const SITE_RATE = Number(process.env.SITE_RATE_PER_MIN || 6000);      // events per site per minute, all clients together
 const STATS_TTL = Number(process.env.STATS_CACHE_SECONDS ?? 30) * 1000; // 0 disables the stats cache
 let floodAt = 0; // last time a flood defence tripped (dropped, per-site limit, per-address share)
-const C = { pathsCompacted: 0, refsCapped: 0, pathsCapped: 0, refsCompacted: 0, vacuums: 0, ipCapped: 0, limited: 0, siteLimited: 0, rejectedSites: 0, rejectedOrigins: 0, dropped: 0, slowStats: 0, maxStatsMs: 0, failFast: 0};
+const C = { bots: 0, invalid: 0, pathsCompacted: 0, refsCapped: 0, pathsCapped: 0, refsCompacted: 0, vacuums: 0, ipCapped: 0, limited: 0, siteLimited: 0, rejectedSites: 0, rejectedOrigins: 0, dropped: 0, slowStats: 0, maxStatsMs: 0, failFast: 0};
 // Intake accepts up to 10x MAX_REFS_PER_DAY distinct hosts per day (a soft ceiling that
 // bounds growth); the hourly compaction (compactRefs) then keeps only the top
 // MAX_REFS_PER_DAY by traffic, established hosts first, and folds the rest into
@@ -445,9 +445,14 @@ const SEC_HEADERS = {
 // For a determined forger, rate-limit at the proxy or CDN and watch for outliers.
 const INS = db.prepare('insert into ev(ts, site, path, name, ref, dev, vid, props, vis, cc) values(?,?,?,?,?,?,?,?,?,?)');
 let queue = [], flushing = false;
+// EVENT_STATUS_HEADER=1 adds X-CalcPulse-Event to every event response: `stored`, `failed`
+// (database write failed, 500) or `dropped; reason=...`, so a sender can tell a stored event
+// from one the server refused (both are 204). Off by default.
+const STATUS_HDR = process.env.EVENT_STATUS_HEADER === '1';
+const sh = v => STATUS_HDR ? { 'x-calcpulse-event': v, 'access-control-expose-headers': 'x-calcpulse-event' } : {};
 const done = (r, ok) => {
-  if (ok) r.writeHead(204, { 'access-control-allow-origin': '*' });
-  else r.writeHead(500, { 'access-control-allow-origin': '*', 'retry-after': '30' });
+  if (ok) r.writeHead(204, { 'access-control-allow-origin': '*', ...sh('stored') });
+  else r.writeHead(500, { 'access-control-allow-origin': '*', 'retry-after': '30', ...sh('failed') });
   r.end();
 };
 const flush = () => {
@@ -479,7 +484,7 @@ const flush = () => {
 const enqueue = (row, r) => { pending.set(row[1], (pending.get(row[1]) || 0) + 1); queue.push([row, r]); if (!flushing) { flushing = true; setImmediate(flush); } };
 function handleEvent(q, r) {
   const ip = clientIp(q);
-  if (limited(ip)) { C.limited++; r.writeHead(429, { 'retry-after': '60' }); return r.end(); }
+  if (limited(ip)) { C.limited++; r.writeHead(429, { 'retry-after': '60', ...sh('dropped; reason=rate-limit') }); return r.end(); }
   if (ORIGINS) {
     let o = '';
     try { o = normOrigin(String(q.headers.origin || '')) } catch {}
@@ -497,21 +502,21 @@ function handleEvent(q, r) {
   });
   q.on('end', () => {
     if (dead) return;
-    let row = null, limitedSite = false;
+    let row = null, limitedSite = false, why = 'invalid';
     try {
       if (/bot|crawl|spider|slurp|curl|wget|python-requests|headless|lighthouse|preview/i.test(q.headers['user-agent'] || '') && !process.env.ALLOW_BOTS) {
-        r.writeHead(204); return r.end();
+        C.bots++; r.writeHead(204, sh('dropped; reason=bot')); return r.end();
       }
       const j = JSON.parse(body);
       if (!NAMES.has(j.n)) throw 0;
       const site = String(j.s || '');
       if (!/^[\w.-]{1,40}$/.test(site)) throw 0;
-      if (!siteAllowed(site)) { C.rejectedSites++; throw 0; }
-      if (siteLimited(site)) { C.siteLimited++; floodAt = Date.now(); limitedSite = true; throw 0; }
+      if (!siteAllowed(site)) { C.rejectedSites++; why = 'unknown-site'; throw 0; }
+      if (siteLimited(site)) { C.siteLimited++; floodAt = Date.now(); limitedSite = true; why = 'site-rate'; throw 0; }
       let path = /^\/[\w\-./%~]{0,119}$/.test(String(j.u)) ? String(j.u) : '/(other)';
       path = pathKey(site, redactPath(path));
-      if (dbFull || reserved(site) >= capFor(site)) { C.dropped++; floodAt = Date.now(); throw 0; }
-      if (ipOver(site, ip)) { C.ipCapped++; floodAt = Date.now(); throw 0; }
+      if (dbFull || reserved(site) >= capFor(site)) { C.dropped++; floodAt = Date.now(); why = dbFull ? 'intake-paused' : 'daily-cap'; throw 0; }
+      if (ipOver(site, ip)) { C.ipCapped++; floodAt = Date.now(); why = 'address-share'; throw 0; }
       const vid = crypto.createHash('sha256').update(salt() + ip + (q.headers['user-agent'] || '')).digest('hex').slice(0, 12);
       const vis = /^[a-z0-9]{8,32}$/.test(String(j.i || ''))
         ? crypto.createHash('sha256').update(salt() + vid + j.i).digest('hex').slice(0, 10) : '';
@@ -534,7 +539,7 @@ function handleEvent(q, r) {
       const props = Object.keys(P).length ? JSON.stringify(P) : null;
       row = [Date.now(), site, path, j.n, refKey(site, ref || '(direct)'), Number(j.w) < 640 ? 'mobile' : 'desktop', vid, props, vis, countryOf(q)];
     } catch (e) {}
-    if (limitedSite) { r.writeHead(429, { 'retry-after': '60' }); return r.end(); }
+    if (limitedSite) { r.writeHead(429, { 'retry-after': '60', ...sh('dropped; reason=site-rate') }); return r.end(); }
     // Invalid or filtered events get 204 (nothing to retry). A failed database
     // write gets 500 so the failure is visible and logged.
     if (row) {
@@ -542,7 +547,8 @@ function handleEvent(q, r) {
       // events share one commit. The response is sent only after the write succeeded.
       return enqueue(row, r);
     }
-    r.writeHead(204, { 'access-control-allow-origin': '*' });
+    if (why == 'invalid') C.invalid++;
+    r.writeHead(204, { 'access-control-allow-origin': '*', ...sh('dropped; reason=' + why) });
     r.end();
   });
 }
@@ -798,7 +804,7 @@ http.createServer((q, r) => {
   if (u.pathname == '/api/health') {
     let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return r.end(JSON.stringify({ ok: true, version: '0.16.2', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
+    return r.end(JSON.stringify({ ok: true, version: '0.16.3', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
   }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);
