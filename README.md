@@ -31,6 +31,6 @@ Test: `npm test` (7 checks).
 - `qa_sweep.py`: drives real Chrome (remote debugging) through your calculator pages, types into the first field and reports which pages produce a result. Needs `websocket-client`.
 
 ## Status and limits
-Early (v0.1). Tested with a smoke test and a sweep of 12 calculator pages on desktop and mobile emulation. No authentication on the dashboard or the stats API: put it behind your own proxy or network rule before exposing it. Set `SECRET` in production. Bot filtering is not built yet. Revenue figures are estimates from the payout you configure.
+Early (v0.2). Tested with a smoke test and a sweep of 12 calculator pages on desktop and mobile emulation. No authentication on the dashboard or the stats API: put it behind your own proxy or network rule before exposing it. Set `SECRET` in production. Obvious bots (bot, crawler, headless, curl and similar user agents) are dropped; set ALLOW_BOTS=1 to keep them, for example when testing with headless Chrome. field_exit also fires on tab hide, not only page unload. Revenue figures are estimates from the payout you configure.
 
 MIT licensed.
