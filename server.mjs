@@ -288,7 +288,7 @@ const vacuumIfFull = async (sync) => {
   finally { vacBusy = false; }
   checkDbSize();
 };
-if (!process.env.PATH_ALLOW) console.error('Notice: PATH_ALLOW is not set, so paths are stored after pattern-based redaction only. For production, list the page prefixes you want kept (PATH_ALLOW=/loan,/mortgage).');
+if (!process.env.PATH_ALLOW) console.error('Notice: PATH_ALLOW is not set, so only the first path segment is stored (PATH_DEPTH, default 1). To keep specific deeper pages, list their prefixes (PATH_ALLOW=/loan,/mortgage).');
 let logged = {};
 let maintainFailed = 0;
 const maintain = first => {
@@ -358,9 +358,12 @@ const swaps = x => (x.match(/\d[a-z]|[a-z]\d/gi) || []).length;
 const idSeg = x => /%(40|25(40|3f|23|3d|26)|3f|23|3d|26)/i.test(x) || /^\d{5,}$/.test(x) || /^[a-z]{1,6}[-_]?\d{3,}$/i.test(x) || /^[0-9a-f]{16,}$/i.test(x) || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(x) || (/^\w{24,}$/.test(x) && /\d/.test(x)) || (/^[a-z0-9]{8,23}$/i.test(x) && swaps(x) >= 3);
 // Names cannot be recognized. PATH_MASK_AFTER=/users,/customers stores the segment after those prefixes as ':name'.
 const PATH_MASK_AFTER = process.env.PATH_MASK_AFTER ? process.env.PATH_MASK_AFTER.split(',').map(x => x.trim().replace(/^\/|\/$/g, '')).filter(Boolean) : [];
+// Without PATH_ALLOW only the first PATH_DEPTH segments (default 1) are kept, so /users/jane/loans is stored as /users. PATH_DEPTH=0 keeps full paths (redaction rules still apply).
+const PATH_DEPTH = Math.floor(numEnv('PATH_DEPTH', 1));
 const redactPath = p => {
   if (p === '/(other)') return p;
   if (PATH_ALLOW && !PATH_ALLOW.some(a => p === a || p.startsWith(a.endsWith('/') ? a : a + '/') || p.startsWith(a + '-'))) return '/(other)';
+  if (!PATH_ALLOW && PATH_DEPTH) p = '/' + p.split('/').filter(Boolean).slice(0, PATH_DEPTH).join('/');
   if (!PATH_REDACT) return p;
   const seg = p.split('/');
   return seg.map((x, i) => i > 0 && PATH_MASK_AFTER.includes(seg[i - 1]) && x ? ':name' : idSeg(x) ? ':id' : x).join('/');
@@ -466,7 +469,7 @@ let queue = [], flushing = false;
 // EVENT_STATUS_HEADER=1 adds X-CalcPulse-Event to every event response: `stored`, `failed`
 // (database write failed, 500) or `dropped; reason=...`, so a sender can tell a stored event
 // from one the server refused (both are 204). Off by default.
-const STATUS_HDR = process.env.EVENT_STATUS_HEADER === '1';
+const STATUS_HDR = process.env.EVENT_STATUS_HEADER !== '0'; // on by default; EVENT_STATUS_HEADER=0 turns it off
 const sh = v => STATUS_HDR ? { 'x-calcpulse-event': v, 'access-control-expose-headers': 'x-calcpulse-event' } : {};
 const done = (r, ok) => {
   if (ok) r.writeHead(204, { 'access-control-allow-origin': '*', ...sh('stored') });
@@ -506,16 +509,16 @@ function handleEvent(q, r) {
   if (ORIGINS) {
     let o = '';
     try { o = normOrigin(String(q.headers.origin || '')) } catch {}
-    if (!ORIGINS.has(o)) { C.rejectedOrigins++; r.writeHead(403); return r.end(); }
+    if (!ORIGINS.has(o)) { C.rejectedOrigins++; r.writeHead(403, sh('dropped; reason=origin')); return r.end(); }
   }
   // Fast reject before reading when the client declares a too-large body.
-  if (Number(q.headers['content-length'] || 0) > MAXBODY) { r.writeHead(413, { connection: 'close' }); return r.end(); }
+  if (Number(q.headers['content-length'] || 0) > MAXBODY) { r.writeHead(413, { connection: 'close', ...sh('dropped; reason=too-large') }); return r.end(); }
 
   let body = '', size = 0, dead = false;
   q.on('data', chunk => {
     if (dead) return;
     size += chunk.length;
-    if (size > MAXBODY) { dead = true; r.writeHead(413, { connection: 'close' }); r.end(); q.destroy(); return; }
+    if (size > MAXBODY) { dead = true; r.writeHead(413, { connection: 'close', ...sh('dropped; reason=too-large') }); r.end(); q.destroy(); return; }
     body += chunk;
   });
   q.on('end', () => {
@@ -713,6 +716,8 @@ function handleStats(q, r, u) {
     resultsWithoutStart: g("select coalesce(sum(r), 0) n from (select sum(name='calc_result') r, sum(name='calc_start') st from ev where site=? and " + LIVE + " group by vid, path having st = 0 and r > 0)")[0].n,
     heavyVisitors: g("select count(*) n from (select vid from ev where site=? and " + LIVE + " group by vid having count(*) > " + heavy + ")")[0].n,
     heavyThreshold: heavy,
+    clicksWindow: g("select count(*) n from ev where site=? and name='cta_click' and " + LIVE)[0].n,
+    clicksFromHeavy: g("select count(*) n from ev where site=? and name='cta_click' and " + LIVE + " and vid in (select vid from ev where site=? and " + LIVE + " group by vid having count(*) > " + heavy + ")", s)[0].n,
     refused: { visitorCap: C.visitorCapped, dailyCap: C.dropped, perAddressShare: C.ipCapped, rateLimited: C.limited, siteRateLimited: C.siteLimited, unknownSites: C.rejectedSites, rejectedOrigins: C.rejectedOrigins, writeFailures: C.failFast },
   };
   const body = JSON.stringify({ intake: 'unverified-browser-events', tot, signals, series, pages, src, dev, buckets, fields, f, ins, cpc: CPC, idwin: VID_RETENTION_DAYS, partial, flood: Date.now() - floodAt < 36e5 });
@@ -823,7 +828,7 @@ http.createServer((q, r) => {
   if (u.pathname == '/api/health') {
     let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return r.end(JSON.stringify({ ok: true, version: '0.17.0', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
+    return r.end(JSON.stringify({ ok: true, version: '0.18.0', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, counters: C }));
   }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);

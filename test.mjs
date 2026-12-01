@@ -259,7 +259,7 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  await sleep(300);
  const gold=await (await fetch(G+'/api/stats?site=gold',{headers:H})).json();pgold.kill();
  gold.series=gold.series.map(({d,...rest})=>rest); // dates depend on the day the test runs
- const expected={intake:'unverified-browser-events',tot:{pv:7,visitors:7,uniq:7},signals:{resultsWithoutStart:0,heavyVisitors:0,heavyThreshold:100,refused:{visitorCap:0,dailyCap:0,perAddressShare:0,rateLimited:0,siteRateLimited:0,unknownSites:0,rejectedOrigins:0,writeFailures:0}},series:[{pv:7,calcs:3}],
+ const expected={intake:'unverified-browser-events',tot:{pv:7,visitors:7,uniq:7},signals:{resultsWithoutStart:0,heavyVisitors:0,heavyThreshold:100,clicksWindow:1,clicksFromHeavy:0,refused:{visitorCap:0,dailyCap:0,perAddressShare:0,rateLimited:0,siteRateLimited:0,unknownSites:0,rejectedOrigins:0,writeFailures:0}},series:[{pv:7,calcs:3}],
   pages:[{path:'/calc',n:6,v:6,w:6,start:4,calcs:3,clicks:1,use:50,calc:true,rev:0.5,rpk:83.33},{path:'/other',n:1,v:1,w:1,start:0,calcs:0,clicks:0,use:0,calc:false,rev:0,rpk:0}],
   src:[{ref:'(direct)',n:1,calcs:0,use:0,clicks:1},{ref:'bing.com',n:3,calcs:0,use:0,clicks:0},{ref:'google.com',n:3,calcs:3,use:100,clicks:0}],
   dev:[{dev:'desktop',n:4,w:4,c:2},{dev:'mobile',n:3,w:3,c:1}],
@@ -507,7 +507,7 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  check('daily cap holds exactly under 200 concurrent requests at the limit (25 stored, none over)',[sr.tot.pv,rr.every(c=>c==204)],[25,true]);
  pr.kill()}
 
-{const pa=await boot(8163,{...SEC,ALLOW_BOTS:'1'});
+{const pa=await boot(8163,{...SEC,ALLOW_BOTS:'1',PATH_DEPTH:'0'});
  const ep=(u,s='red')=>fetch('http://127.0.0.1:8163/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s,u,n:'pageview'})});
  for(const u of ['/orders/123456789/receipt','/u/jane%40example.com/profile','/reset/9f86d081884c7d659a2feaa0c55ad015','/loan-calculator','/a/AbCdEfGhIjKlMnOpQrStUvWx1']) await ep(u);
  await sleep(200);
@@ -557,7 +557,7 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
 
 // ---- v0.16: export contract calcpulse-events/1
 {const dbx='/tmp/cp-test-export-'+Date.now()+'.db';
- const px=await boot(8155,{...SEC,TRUST_PROXY:'1',PROXY_SECRET:GPX,COUNTRY_HEADER:'cf-ipcountry',RATE_PER_MIN:'1000'},dbx);
+ const px=await boot(8155,{...SEC,PATH_DEPTH:'0',TRUST_PROXY:'1',PROXY_SECRET:GPX,COUNTRY_HEADER:'cf-ipcountry',RATE_PER_MIN:'1000'},dbx);
  const ex=(ip,u,n,cc)=>fetch('http://127.0.0.1:8155/e',{method:'POST',headers:{...PX,'x-forwarded-for':ip,'user-agent':'t',...(cc?{'cf-ipcountry':cc}:{})},body:JSON.stringify({s:'ex',w:1200,u,n,i:'e0000001'})});
  await ex('5.5.5.5','/orders/123456789/x','pageview','eg');await ex('5.5.5.5','/loan','calc_start','eg');await ex('5.5.5.6','/loan','pageview');await ex('5.5.5.7','/loan','pageview','xx');
  await sleep(300);
@@ -579,7 +579,7 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  px.kill()}
 
 // ---- v0.17: path redaction: names, short ids, query values
-{const pn=await boot(8154,{...SEC,ALLOW_BOTS:'1',PATH_MASK_AFTER:'/users,customers'});
+{const pn=await boot(8154,{...SEC,PATH_DEPTH:'0',ALLOW_BOTS:'1',PATH_MASK_AFTER:'/users,customers'});
  const en=u=>fetch('http://127.0.0.1:8154/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'nm',u,n:'pageview'})});
  const sent=['/orders/ORD-12345/track','/item/id98765','/invoice/48213','/s/a1b2c3d4e5','/users/jane-doe/settings','/customers/Ahmed.Ali','/50-30-20-budget-calculator','/mortgage2024','/blog/2026','/loan?email=jane@x.com&id=7','/loan#token=abc','/go%3Femail%3Da','/u/mail%2540x','/f/3f2504e0-4f89-11d3-9a0c-0305e82c3301','/401k-calculator'];
  for(const u of sent)await en(u);
@@ -655,6 +655,21 @@ for(const sd of ['1','0']){
  const ps=await boot(8145,{...SEC,VID_RETENTION_DAYS:'1',SECURE_DELETE:sd},dbs);await sleep(500);ps.kill();await sleep(200);
  const left=fs.readFileSync(dbs).includes('SECRETVID');
  check(sd=='1'?'secure_delete (default): erased visitor ids are zeroed in the database file':'control, SECURE_DELETE=0: the old ids are still readable in free space (shows the test can see them)',left,sd=='1'?false:true);
+}
+
+// ---- v0.18: status header on by default (also on 403/413), first-segment path default, clicks from suspicious visitors
+{const pd=await boot(8144,{...SEC,ORIGINS:'https://ok.example',SUSPECT_EVENTS_PER_VISITOR:'3',CPC:'1'});
+ const P=(b,h={})=>fetch('http://127.0.0.1:8144/e',{method:'POST',headers:{'user-agent':'t',origin:'https://ok.example',...h},body:typeof b=='string'?b:JSON.stringify(b)});
+ const bad=await P({s:'dd',u:'/x',n:'pageview'},{origin:'https://evil.example'});
+ const big=await P('{"s":"dd","pad":"'+'a'.repeat(20000)+'"}');
+ const ok=await P({s:'dd',u:'/users/jane-doe/loans',n:'pageview',i:'visitor1abcdefgh'});
+ for(let i=0;i<4;i++)await P({s:'dd',u:'/users',n:'cta_click',i:'heavyvisitor1abcd'});
+ await P({s:'dd',u:'/users',n:'cta_click',i:'normalvisitor1abc'},{'user-agent':'other'});
+ await sleep(300);
+ const sd=await (await fetch('http://127.0.0.1:8144/api/stats?site=dd',{headers:H})).json();pd.kill();
+ check('status header is on by default, including early 403 and 413 drops',[bad.status,bad.headers.get('x-calcpulse-event'),big.status,big.headers.get('x-calcpulse-event'),ok.headers.get('x-calcpulse-event')],[403,'dropped; reason=origin',413,'dropped; reason=too-large','stored']);
+ check('without PATH_ALLOW only the first path segment is stored',sd.pages.map(p=>p.path).filter(x=>x.startsWith('/users')),['/users']);
+ check('clicks from suspicious visitors are reported separately',[sd.signals.clicksWindow,sd.signals.clicksFromHeavy],[5,4]);
 }
 
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
