@@ -15,6 +15,16 @@ All screenshots use simulated demo data (the dashboard shows a "DEMO DATA" banne
 |---|---|---|
 | ![Dashboard on a phone](docs/dashboard-mobile.svg) | ![Dashboard in Arabic](docs/dashboard-arabic.svg) | ![Empty state before the first visit](docs/empty-state.svg) |
 
+Fresh renders (headless Chrome against a locally seeded demo site, plus one real sweep of the live Penny Path preview through a local mirror):
+
+| Demo dashboard, desktop | Demo dashboard, mobile |
+|---|---|
+| ![Demo dashboard, desktop](docs/demo-dashboard-desktop.svg) | ![Demo dashboard, mobile](docs/demo-dashboard-mobile.svg) |
+
+| Live-site sweep (real page, local mirror) | Measured speedup, v0.4 to v0.6 |
+|---|---|
+| ![Real calculator page tracked by CalcPulse](docs/live-site-sweep.svg) | ![Query times before and after](docs/perf-before-after.svg) |
+
 ## What it takes from other tools (all open source, credited)
 - GoatCounter: tiny footprint, no cookies, one process.
 - Umami: custom events with properties. CalcPulse answers the `umami.track(name, data)` API, so a site that already calls Umami works unchanged. The bridge works in every load order: CalcPulse first (the real Umami v2 keeps an existing `window.umami`, so ours stays and forwards), Umami first (we wrap its `track`, so calls reach both), and a late replacement of `window.umami` (a property setter bridges the new object the moment it is assigned; where `defineProperty` is not allowed on `window`, we re-bridge on load and at 250 ms / 1 s / 3 s, and an event in that small gap reaches Umami but can miss CalcPulse).
