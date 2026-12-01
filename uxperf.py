@@ -78,7 +78,7 @@ def cmd_seed():
     print('seeded demo rows:', n1, 'perf rows:', n2)
 
 def start_server():
-    env = dict(os.environ, TOKEN=TOK, SECRET=SEC, PORT=str(PORT), DB=DB, TRUST_PROXY='1')
+    env = dict(os.environ, TOKEN=TOK, SECRET=SEC, PORT=str(PORT), DB=DB, TRUST_PROXY='0')
     p = subprocess.Popen(['node', '--no-warnings', os.path.expanduser('~/review/calcpulse/server.mjs')],
                          env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          cwd=os.path.expanduser('~/review/calcpulse'))

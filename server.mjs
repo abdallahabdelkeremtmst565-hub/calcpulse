@@ -49,12 +49,22 @@ if (VID_RETENTION_DAYS > RETENTION_DAYS) { console.error('VID_RETENTION_DAYS is 
 // the limiter. Without PROXY_SECRET, firewall the origin to the proxy.
 const TRUST_PROXY = process.env.TRUST_PROXY == '1';
 const PROXY_SECRET = process.env.PROXY_SECRET || '';
+if (TRUST_PROXY && PROXY_SECRET.length < 16) {
+  console.error('Refusing to start: TRUST_PROXY=1 needs PROXY_SECRET (16+ characters), sent by your proxy as X-Proxy-Secret. Without it anyone who can reach this port directly can spoof X-Forwarded-For.');
+  process.exit(1);
+}
 // Upper bound on distinct site ids when SITES is not set, so junk ids cannot grow
 // the database without limit. New ids past the cap are dropped quietly.
 const MAX_SITES = Number(process.env.MAX_SITES || 50);
 // Distinct referrer hosts accepted per site per UTC day; later new ones are stored
 // as '(other)'. Bounds what a referrer flood can add to the source table.
 const MAX_REFS = Number(process.env.MAX_REFS_PER_DAY || 200);
+const MAX_PATHS = Number(process.env.MAX_PATHS || 200);               // distinct page paths per site; the rest become '/(other)'
+const MAX_EVENTS_DAY = Number(process.env.MAX_EVENTS_PER_SITE_DAY || 500000); // events stored per site per UTC day
+const MAX_DB_MB = Number(process.env.MAX_DB_MB || 2048);              // intake pauses while the database file is larger
+const SITE_RATE = Number(process.env.SITE_RATE_PER_MIN || 6000);      // events per site per minute, all clients together
+const STATS_TTL = Number(process.env.STATS_CACHE_SECONDS ?? 30) * 1000; // 0 disables the stats cache
+const C = { limited: 0, siteLimited: 0, rejectedSites: 0, rejectedOrigins: 0, dropped: 0, slowStats: 0, maxStatsMs: 0 };
 const dayRefs = new Map(); // 'site|day' -> Set of refs (rebuilt from the database after a restart)
 const refKey = (site, ref) => {
   const day = new Date().toISOString().slice(0, 10), k = site + '|' + day;
@@ -101,7 +111,9 @@ const db = new DatabaseSync(process.env.DB || 'calcpulse.db');
 db.exec(`create table if not exists ev(
   id integer primary key, ts integer, site text, path text, name text,
   ref text, dev text, vid text, props text);
-  create index if not exists i1 on ev(site, ts);`);
+  create index if not exists i1 on ev(site, ts);
+  create index if not exists i2 on ev(site, name, ts);
+  create index if not exists i3 on ev(site, ref);`);
 try { db.exec('alter table ev add column vis text') } catch {} // visit id hash, added in v0.5
 
 const purgeOld = () => db.prepare('delete from ev where ts < ?').run(Date.now() - RETENTION_DAYS * 864e5);
@@ -116,20 +128,62 @@ const purgeOld = () => db.prepare('delete from ev where ts < ?').run(Date.now() 
 const eraseOldIds = () => db.prepare(
   "update ev set vid = 'erased-' || id, vis = '' where ts < ? and vid not like 'erased-%'"
 ).run(Date.now() - VID_RETENTION_DAYS * 864e5);
-const maintain = () => { purgeOld(); eraseOldIds(); };
-maintain();
-setInterval(maintain, 36e5).unref(); // hourly
+// Row cap: past MAX_ROWS the oldest rows go first, so size is bounded as well as age.
+const MAX_ROWS = Number(process.env.MAX_ROWS || 5000000);
+const evictOldest = () => {
+  const n = db.prepare('select count(*) n from ev').get().n;
+  if (n > MAX_ROWS) {
+    db.prepare('delete from ev where id in (select id from ev order by id limit ?)').run(n - MAX_ROWS);
+    console.error('MAX_ROWS=' + MAX_ROWS + ' exceeded: dropped the ' + (n - MAX_ROWS) + ' oldest rows.');
+  }
+};
+const maintain = () => {
+  purgeOld(); evictOldest(); eraseOldIds(); checkDbSize();
+  if (C.limited || C.siteLimited || C.rejectedSites || C.rejectedOrigins || C.dropped || C.slowStats)
+    console.error('last hour: ' + JSON.stringify(C));
+  for (const k of Object.keys(C)) C[k] = 0;
+};
 
 // ---- rate limiting (in memory, per process) -------------------------------------
 const fromProxy = q => {
   if (!TRUST_PROXY) return false;
-  if (!PROXY_SECRET) return true;
   const a = Buffer.from(String(q.headers['x-proxy-secret'] || '')), b = Buffer.from(PROXY_SECRET);
   return a.length == b.length && crypto.timingSafeEqual(a, b);
 };
 const clientIp = q => fromProxy(q)
   ? (String(q.headers['x-forwarded-for'] || '').split(',').pop().trim() || q.socket.remoteAddress)
   : q.socket.remoteAddress;
+const dayCounts = new Map(); // 'site|day' -> events stored today (rebuilt from the database after a restart)
+const today = () => new Date().toISOString().slice(0, 10);
+const dayCount = site => {
+  const day = today(), k = site + '|' + day;
+  if (!dayCounts.has(k)) {
+    for (const old of dayCounts.keys()) if (!old.endsWith('|' + day)) dayCounts.delete(old);
+    dayCounts.set(k, db.prepare('select count(*) n from ev where site=? and ts>=?').get(site, Date.parse(day + 'T00:00:00Z')).n);
+  }
+  return dayCounts.get(k);
+};
+const bumpDay = site => dayCounts.set(site + '|' + today(), dayCount(site) + 1);
+const sitePaths = new Map(); // site -> Set of paths seen (rebuilt from the database after a restart)
+const pathKey = (site, path) => {
+  let set = sitePaths.get(site);
+  if (!set) { set = new Set(db.prepare('select distinct path from ev where site=?').all(site).map(e => e.path)); sitePaths.set(site, set); }
+  if (set.has(path)) return path;
+  if (set.size >= MAX_PATHS) return '/(other)';
+  set.add(path);
+  return path;
+};
+let dbFull = false;
+const checkDbSize = () => {
+  try {
+    const f = process.env.DB || 'calcpulse.db';
+    const mb = fs.statSync(f).size / 1048576;
+    const was = dbFull; dbFull = mb > MAX_DB_MB;
+    if (dbFull && !was) console.error('Database is ' + Math.round(mb) + ' MB, over MAX_DB_MB=' + MAX_DB_MB + ': intake paused until it shrinks (lower RETENTION_DAYS, VACUUM, or raise the cap).');
+  } catch {}
+};
+maintain();
+setInterval(maintain, 36e5).unref(); // hourly
 let knownSites = null; // loaded lazily; kept in memory afterwards
 const siteAllowed = site => {
   if (SITES) return SITES.has(site);
@@ -139,14 +193,18 @@ const siteAllowed = site => {
   knownSites.add(site);
   return true;
 };
-let hits = new Map();
-setInterval(() => hits = new Map(), 6e4).unref(); // one-minute window
-const limited = ip => {
-  if (hits.size > 20000) hits.clear();
-  const n = (hits.get(ip) || 0) + 1;
-  hits.set(ip, n);
-  return n > RATE;
+let hits = new Map(), siteHits = new Map();
+setInterval(() => { hits = new Map(); siteHits = new Map(); }, 6e4).unref(); // one-minute window
+// Over 20,000 addresses in a window: forget the oldest one instead of wiping every
+// counter (a wipe would let an attacker reset everyone's limit by flooding addresses).
+const bump = (m, key, max) => {
+  if (!m.has(key) && m.size >= 20000) m.delete(m.keys().next().value);
+  const n = (m.get(key) || 0) + 1;
+  m.set(key, n);
+  return n > max;
 };
+const limited = ip => bump(hits, ip, RATE);
+const siteLimited = site => bump(siteHits, site, SITE_RATE);
 
 // ---- input cleaning --------------------------------------------------------------
 // Short, safe text: letters, numbers and a few symbols, 40 characters.
@@ -199,11 +257,11 @@ const SEC_HEADERS = {
 // For a determined forger, rate-limit at the proxy or CDN and watch for outliers.
 function handleEvent(q, r) {
   const ip = clientIp(q);
-  if (limited(ip)) { r.writeHead(429, { 'retry-after': '60' }); return r.end(); }
+  if (limited(ip)) { C.limited++; r.writeHead(429, { 'retry-after': '60' }); return r.end(); }
   if (ORIGINS) {
     let o = '';
     try { o = normOrigin(String(q.headers.origin || '')) } catch {}
-    if (!ORIGINS.has(o)) { r.writeHead(403); return r.end(); }
+    if (!ORIGINS.has(o)) { C.rejectedOrigins++; r.writeHead(403); return r.end(); }
   }
   // Fast reject before reading when the client declares a too-large body.
   if (Number(q.headers['content-length'] || 0) > MAXBODY) { r.writeHead(413, { connection: 'close' }); return r.end(); }
@@ -217,7 +275,7 @@ function handleEvent(q, r) {
   });
   q.on('end', () => {
     if (dead) return;
-    let row = null;
+    let row = null, limitedSite = false;
     try {
       if (/bot|crawl|spider|slurp|curl|wget|python-requests|headless|lighthouse|preview/i.test(q.headers['user-agent'] || '') && !process.env.ALLOW_BOTS) {
         r.writeHead(204); return r.end();
@@ -225,8 +283,12 @@ function handleEvent(q, r) {
       const j = JSON.parse(body);
       if (!NAMES.has(j.n)) throw 0;
       const site = String(j.s || '');
-      if (!/^[\w.-]{1,40}$/.test(site) || !siteAllowed(site)) throw 0;
-      const path = /^\/[\w\-./%~]{0,119}$/.test(String(j.u)) ? String(j.u) : '/(other)';
+      if (!/^[\w.-]{1,40}$/.test(site)) throw 0;
+      if (!siteAllowed(site)) { C.rejectedSites++; throw 0; }
+      if (siteLimited(site)) { C.siteLimited++; limitedSite = true; throw 0; }
+      let path = /^\/[\w\-./%~]{0,119}$/.test(String(j.u)) ? String(j.u) : '/(other)';
+      path = pathKey(site, path);
+      if (dbFull || dayCount(site) >= MAX_EVENTS_DAY) { C.dropped++; throw 0; }
       const vid = crypto.createHash('sha256').update(salt() + ip + (q.headers['user-agent'] || '')).digest('hex').slice(0, 12);
       const vis = /^[a-z0-9]{8,32}$/.test(String(j.i || ''))
         ? crypto.createHash('sha256').update(salt() + vid + j.i).digest('hex').slice(0, 10) : '';
@@ -249,11 +311,13 @@ function handleEvent(q, r) {
       const props = Object.keys(P).length ? JSON.stringify(P) : null;
       row = [Date.now(), site, path, j.n, refKey(site, ref || '(direct)'), Number(j.w) < 640 ? 'mobile' : 'desktop', vid, props, vis];
     } catch (e) {}
+    if (limitedSite) { r.writeHead(429, { 'retry-after': '60' }); return r.end(); }
     // Invalid or filtered events get 204 (nothing to retry). A failed database
     // write gets 500 so the failure is visible and logged.
     if (row) {
       try {
         db.prepare('insert into ev(ts, site, path, name, ref, dev, vid, props, vis) values(?,?,?,?,?,?,?,?,?)').run(...row);
+        bumpDay(row[1]);
       } catch (e) {
         console.error('db write failed:', e.code || e.message);
         r.writeHead(500, { 'access-control-allow-origin': '*', 'retry-after': '30' });
@@ -266,8 +330,15 @@ function handleEvent(q, r) {
 }
 
 // ---- dashboard data ------------------------------------------------------------------
+const statsCache = new Map(); // site -> { t, body }
 function handleStats(q, r, u) {
   const s = u.searchParams.get('site') || '';
+  const hit = STATS_TTL > 0 && statsCache.get(s);
+  if (hit && Date.now() - hit.t < STATS_TTL) {
+    r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+    return r.end(hit.body);
+  }
+  const t0 = Date.now();
   const g = (sql, ...a) => db.prepare(sql).all(s, ...a);
   const day = 864e5;
   // Visitor-level figures count only events whose timestamp is inside the identifier
@@ -286,7 +357,7 @@ function handleStats(q, r, u) {
   const dayRows = w => g("select strftime('%Y-%m-%d', ts/1000, 'unixepoch') d, count(*) n from ev where site=? and name='pageview'" + (w ? " and " + LIVE : "") + " group by d order by d");
   for (const e of dayRows(true)) DAY[e.d] = { d: e.d, pv: e.n, calcs: 0 };
   const allDays = dayRows(false).map(e => ({ d: e.d, pv: e.n }));
-  const pv = g("select path, count(*) n, count(distinct case when " + LIVE + " then vid end) v from ev where site=? and name='pageview' group by path order by n desc");
+  const pv = g("select path, count(*) n, count(distinct case when " + LIVE + " then vid end) v from ev where site=? and name='pageview' group by path order by n desc limit 200");
   const cnt = n => Object.fromEntries(g("select path, count(*) n from ev where site=? and name='" + n + "' group by path").map(e => [e.path, e.n]));
   const ck = cnt('cta_click');
   // Offer clicks inside the identifier window: the click base of the per-1,000-
@@ -335,7 +406,7 @@ function handleStats(q, r, u) {
   const srcPV = {};
   for (const e of g("select ref, path, count(*) n from ev where site=? and name='pageview' and " + LIVE + " group by ref, path"))
     if (calcPaths.has(e.path)) srcPV[e.ref] = (srcPV[e.ref] || 0) + e.n;
-  const src = g("select ref, count(*) n, sum(name='cta_click') k from ev where site=? and name in ('pageview','calc_result','cta_click') group by ref order by n desc limit 100")
+  const src = g("select ref, count(*) n, sum(name='cta_click') k from ev where site=? and name in ('pageview','calc_result','cta_click') group by ref order by n desc, ref limit 100")
     .map(x => {
       const pvn = srcPV[x.ref] || 0;
       return { ref: x.ref, n: srcN[x.ref] || 0, calcs: SRCV[x.ref] || 0, use: pvn ? +((SRCV[x.ref] || 0) / pvn * 100).toFixed(1) : 0, clicks: x.k };
@@ -370,14 +441,21 @@ function handleStats(q, r, u) {
   }
   if (fields.length) ins.push({ t: 'warn', m: `Most people quit at field "${fields[0].f}" on ${fields[0].path} (${fields[0].n} exits). Simplify or add a hint there.` });
 
-  r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store', ...SEC_HEADERS });
-  r.end(JSON.stringify({ tot, series, pages, src, dev, buckets, fields, f, ins, cpc: CPC, idwin: VID_RETENTION_DAYS }));
+  const body = JSON.stringify({ tot, series, pages, src, dev, buckets, fields, f, ins, cpc: CPC, idwin: VID_RETENTION_DAYS });
+  const ms = Date.now() - t0;
+  C.maxStatsMs = Math.max(C.maxStatsMs, ms);
+  if (ms > 1000) { C.slowStats++; console.error('slow /api/stats for site ' + s + ': ' + ms + ' ms'); }
+  if (STATS_TTL > 0) { if (statsCache.size > 200) statsCache.clear(); statsCache.set(s, { t: Date.now(), body }); }
+  r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  r.end(body);
 }
 
 // ---- CSV export (raw events for one site) -------------------------------------------
 function handleExport(q, r, u) {
   const s = u.searchParams.get('site') || '';
-  const rows = db.prepare('select ts, path, name, ref, dev, props from ev where site=? order by ts').all(s);
+  // Streamed in chunks of 5,000 rows, at most EXPORT_MAX_ROWS (default 200,000), so a
+  // big site never builds one giant string in memory. Newest rows come last.
+  const cap = Number(process.env.EXPORT_MAX_ROWS || 200000);
   // CSV cells starting with =, +, - or @ are prefixed so spreadsheets do not run them.
   const cell = v => {
     v = String(v ?? '');
@@ -387,9 +465,20 @@ function handleExport(q, r, u) {
   r.writeHead(200, {
     'content-type': 'text/csv', 'cache-control': 'no-store',
     'content-disposition': 'attachment; filename=calcpulse-' + s.replace(/[^\w.-]/g, '') + '.csv',
-    ...SEC_HEADERS,
   });
-  r.end('time,path,event,source,device,details\n' + rows.map(x => [new Date(x.ts).toISOString(), x.path, x.name, x.ref, x.dev, x.props].map(cell).join(',')).join('\n'));
+  r.write('time,path,event,source,device,details\n');
+  const stmt = db.prepare('select id, ts, path, name, ref, dev, props from ev where site=? and id>? order by id limit 5000');
+  let last = 0, sent = 0;
+  const pump = () => {
+    if (r.destroyed) return;
+    const rows = stmt.all(s, last);
+    if (!rows.length || sent >= cap) return r.end();
+    const take = rows.slice(0, cap - sent);
+    last = rows[rows.length - 1].id; sent += take.length;
+    const ok = r.write(take.map(x => [new Date(x.ts).toISOString(), x.path, x.name, x.ref, x.dev, x.props].map(cell).join(',')).join('\n') + '\n');
+    if (ok) setImmediate(pump); else r.once('drain', pump);
+  };
+  pump();
 }
 
 // ---- static files: read once, served gzipped when the client accepts it ---------

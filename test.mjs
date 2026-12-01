@@ -4,13 +4,14 @@ const R=[];const check=(n,a,b)=>R.push([n,a,b]);const sleep=ms=>new Promise(r=>s
 import crypto from 'node:crypto';
 // Fresh random credentials every run: no secret literals live in the repo.
 const SEC={TOKEN:crypto.randomBytes(24).toString('hex'),SECRET:crypto.randomBytes(24).toString('hex')};
-const boot=async(port,env,db)=>{const p=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:String(port),DB:db||'/tmp/cp-test-'+port+'-'+Date.now()+'.db',...env},stdio:['ignore','ignore','ignore']});await sleep(1200);return p};
+const boot=async(port,env,db)=>{const p=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:String(port),STATS_CACHE_SECONDS:'0',DB:db||'/tmp/cp-test-'+port+'-'+Date.now()+'.db',...env},stdio:['ignore','ignore','ignore']});await sleep(1200);return p};
+const GPX=crypto.randomBytes(16).toString('hex'),PX={'x-proxy-secret':GPX};
 const H={authorization:'Bearer '+SEC.TOKEN};
 
 // ---- main server
 const U='http://127.0.0.1:8199';
-const p=await boot(8199,{...SEC,CPC:'0.5',TRUST_PROXY:'1',RATE_PER_MIN:'5000',FIELDS:'rate,amount,term',OFFERS:'card-a,card-b'});
-const post=(b,ip,ua='t')=>fetch(U+'/e',{method:'POST',headers:{'x-forwarded-for':ip,'user-agent':ua},body:JSON.stringify({s:'t',w:1200,...b})});
+const p=await boot(8199,{...SEC,CPC:'0.5',TRUST_PROXY:'1',PROXY_SECRET:GPX,RATE_PER_MIN:'5000',FIELDS:'rate,amount,term',OFFERS:'card-a,card-b'});
+const post=(b,ip,ua='t')=>fetch(U+'/e',{method:'POST',headers:{...PX,'x-forwarded-for':ip,'user-agent':ua},body:JSON.stringify({s:'t',w:1200,...b})});
 for(let i=0;i<10;i++){const ip='1.1.1.'+i;await post({u:'/loan',n:'pageview',r:'https://google.com/'},ip);
  if(i<7)await post({u:'/loan',n:'calc_start'},ip);
  if(i<5)await post({u:'/loan',n:'calc_result',p:{balance:5200}},ip);
@@ -26,12 +27,12 @@ await post({u:'/loan',n:'drop table'},'9.9.9.8');
 await post({u:'/<script>alert(1)</script>',n:'pageview'},'9.9.9.7');
 await post({u:'/rt',n:'calc_result',p:{balance:'5200',email:'a@b.com',note:'hello',debt:-50,junk:'12abc',field:'<img onerror=x>',offer:'evil-offer'}},'4.4.4.4');
 // two overlapping visits: same visitor, same page, two tabs, events interleaved. Visit A finishes, visit B only starts.
-const ov=(b,i)=>fetch(U+'/e',{method:'POST',headers:{'x-forwarded-for':'6.6.6.6','user-agent':'t'},body:JSON.stringify({s:'ov',w:1200,u:'/loan',i,...b})});
+const ov=(b,i)=>fetch(U+'/e',{method:'POST',headers:{...PX,'x-forwarded-for':'6.6.6.6','user-agent':'t'},body:JSON.stringify({s:'ov',w:1200,u:'/loan',i,...b})});
 for(const [n,i] of [['pageview','aaaaaaaa'],['pageview','bbbbbbbb'],['calc_start','aaaaaaaa'],['calc_start','bbbbbbbb'],['calc_result','aaaaaaaa'],['cta_click','aaaaaaaa'],['cta_click','bbbbbbbb']])await ov({n},i);
 // text values with no allowlist set for that key are dropped, not learned
 await ov({n:'field_exit',p:{field:'rate',offer:'card-a',note:'x'}},'aaaaaaaa');
 // a visit that sends the same result three times counts once in every figure (source, device, day)
-const rp=(b)=>fetch(U+'/e',{method:'POST',headers:{'x-forwarded-for':'7.7.7.7','user-agent':'t'},body:JSON.stringify({s:'rep',w:500,u:'/loan',i:'cccccccc',r:'https://news.example/x',...b})});
+const rp=(b)=>fetch(U+'/e',{method:'POST',headers:{...PX,'x-forwarded-for':'7.7.7.7','user-agent':'t'},body:JSON.stringify({s:'rep',w:500,u:'/loan',i:'cccccccc',r:'https://news.example/x',...b})});
 for(const n of['pageview','calc_start','calc_result','calc_result','calc_result'])await rp({n});
 await sleep(300);
 const get=(path,h=H)=>fetch(U+path,{headers:h});
@@ -240,9 +241,9 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
 
 // ---- golden differential test: the exact stats output for a fixed dataset must
 // never change unnoticed (guards the v0.7 readable rewrite and any future refactor).
-{const pgold=await boot(8188,{...SEC,CPC:'0.5',TRUST_PROXY:'1',RATE_PER_MIN:'5000',FIELDS:'rate,amount',OFFERS:'card-a'});
+{const pgold=await boot(8188,{...SEC,CPC:'0.5',TRUST_PROXY:'1',PROXY_SECRET:GPX,RATE_PER_MIN:'5000',FIELDS:'rate,amount',OFFERS:'card-a'});
  const G='http://127.0.0.1:8188';
- const gpost=(b,ip,w=1200)=>fetch(G+'/e',{method:'POST',headers:{'x-forwarded-for':ip,'user-agent':'t'},body:JSON.stringify({s:'gold',w,...b})});
+ const gpost=(b,ip,w=1200)=>fetch(G+'/e',{method:'POST',headers:{...PX,'x-forwarded-for':ip,'user-agent':'t'},body:JSON.stringify({s:'gold',w,...b})});
  const refs=['https://google.com/','https://google.com/','https://google.com/','https://bing.com/','https://bing.com/','https://bing.com/'];
  for(let i=0;i<6;i++){const ip='10.0.0.'+(i+1),w=i%2?500:1200;
   await gpost({u:'/calc',n:'pageview',r:refs[i]},ip,w);
@@ -256,7 +257,7 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  gold.series=gold.series.map(({d,...rest})=>rest); // dates depend on the day the test runs
  const expected={tot:{pv:7,visitors:7},series:[{pv:7,calcs:3}],
   pages:[{path:'/calc',n:6,v:6,w:6,start:4,calcs:3,clicks:1,use:50,calc:true,rev:0.5,rpk:83.33},{path:'/other',n:1,v:1,w:1,start:0,calcs:0,clicks:0,use:0,calc:false,rev:0,rpk:0}],
-  src:[{ref:'(direct)',n:1,calcs:0,use:0,clicks:1},{ref:'google.com',n:3,calcs:3,use:100,clicks:0},{ref:'bing.com',n:3,calcs:0,use:0,clicks:0}],
+  src:[{ref:'(direct)',n:1,calcs:0,use:0,clicks:1},{ref:'bing.com',n:3,calcs:0,use:0,clicks:0},{ref:'google.com',n:3,calcs:3,use:100,clicks:0}],
   dev:[{dev:'desktop',n:4,w:4,c:2},{dev:'mobile',n:3,w:3,c:1}],
   buckets:[{path:'/calc',props:'{"balance":"5000+"}',n:3}],
   fields:[{path:'/other',f:'rate',n:1}],
@@ -331,6 +332,32 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  const via=[];for(let i=0;i<5;i++)via.push(await pe('8.8.8.'+(i<4?1:2),PXS));
  check('PROXY_SECRET: requests from the proxy are limited per forwarded address',via,[204,204,204,429,204]);
  pp.kill()}
+
+
+// ---- v0.11: TRUST_PROXY needs PROXY_SECRET, stats cache, path cap, per-site cap, row cap, CSV stream
+{const pt=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:'8180',DB:'/tmp/cp-test-tp.db',...SEC,TRUST_PROXY:'1'},stdio:'ignore'});
+ check('TRUST_PROXY=1 without PROXY_SECRET refuses to start',await new Promise(r=>pt.on('exit',r)),1)}
+{const pc=await boot(8179,{...SEC,STATS_CACHE_SECONDS:'60',MAX_PATHS:'3',MAX_EVENTS_PER_SITE_DAY:'6'});
+ const pe2=(u)=>fetch('http://127.0.0.1:8179/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'cc',u,n:'pageview'})});
+ for(const u of ['/a','/b','/c','/d'])await pe2(u);
+ await sleep(150);
+ const st=()=>fetch('http://127.0.0.1:8179/api/stats?site=cc',{headers:H}).then(r=>r.json());
+ const s1=await st();
+ check('path cap: 4th distinct path folds into /(other)',s1.pages.map(p=>p.path).sort(),['/(other)','/a','/b','/c']);
+ await pe2('/a');await pe2('/a');await sleep(150);
+ check('stats cache serves the same body inside the TTL',(await st()).tot.pv,4);
+ await pe2('/a');await pe2('/a');await sleep(150);
+ const csv=await (await fetch('http://127.0.0.1:8179/export.csv?site=cc',{headers:H})).text();
+ check('per-site daily event cap: 6 stored, the rest dropped; CSV streams header + 6 rows',csv.trim().split('\n').length,7);
+ pc.kill()}
+{const rdb='/tmp/cp-test-rows-'+Date.now()+'.db';
+ {const d=new DatabaseSync(rdb);d.exec('create table ev(id integer primary key,ts integer,site text,path text,name text,ref text,dev text,vid text,props text,vis text)');
+  const ins=d.prepare('insert into ev(ts,site,path,name,ref,dev,vid,vis) values(?,?,?,?,?,?,?,?)');
+  for(let i=0;i<20;i++)ins.run(Date.now()-i*1000,'r','/p'+i,'pageview','x','desktop','v'+i,'');d.close()}
+ const pr=await boot(8178,{...SEC,MAX_ROWS:'8'},rdb);
+ const rc=(await (await fetch('http://127.0.0.1:8178/export.csv?site=r',{headers:H})).text()).trim().split('\n');
+ check('MAX_ROWS evicts the lowest ids first (kept 8, newest id kept, oldest gone)',[rc.length-1,rc.some(l=>l.includes('/p19')),rc.some(l=>l.includes('/p0"'))],[8,true,false]);
+ pr.kill()}
 
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);
