@@ -13,5 +13,7 @@ window.umami.track=function(n,p){if(n=='calculator-result'||n=='calc_result')don
 function touch(e){var t=e.target;if(!t||!t.closest||!t.closest('main')||!/^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName))return;last=lbl(t);if(!started){started=1;send('calc_start')}}
 document.addEventListener('input',touch,true);document.addEventListener('change',touch,true);
 function leave(){if(started&&!done&&last){send('field_exit',{field:last});started=0}}
-addEventListener('pagehide',leave);document.addEventListener('visibilitychange',function(){if(document.visibilityState=='hidden')leave()});
+// a real exit: the page is going away. A tab switch is not an exit: when hidden, wait 30s and cancel if the visitor comes back
+var hid=0;addEventListener('pagehide',function(){clearTimeout(hid);leave()});
+document.addEventListener('visibilitychange',function(){clearTimeout(hid);if(document.visibilityState=='hidden')hid=setTimeout(leave,30000)});
 })();
