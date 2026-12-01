@@ -4,6 +4,17 @@ Cookieless analytics built for calculator and tool sites. Zero dependencies, one
 
 Generic analytics tell you page views. A calculator site needs to know: who starts a calculation, who finishes, where they quit, which source brings people who actually use the tool, and which offer click pays.
 
+## Screenshots
+All screenshots use simulated demo data (the dashboard shows a "DEMO DATA" banner on demo sites). No real visitors or personal data.
+
+| Light | Dark (follows the system setting) |
+|---|---|
+| ![Dashboard, light](docs/dashboard-light.svg) | ![Dashboard, dark](docs/dashboard-dark.svg) |
+
+| Mobile | Arabic (right to left) | Empty state |
+|---|---|---|
+| ![Dashboard on a phone](docs/dashboard-mobile.svg) | ![Dashboard in Arabic](docs/dashboard-arabic.svg) | ![Empty state before the first visit](docs/empty-state.svg) |
+
 ## What it takes from other tools (all open source, credited)
 - GoatCounter: tiny footprint, no cookies, one process.
 - Umami: custom events with properties. CalcPulse answers the `umami.track(name, data)` API, so a site that already calls Umami works unchanged.
@@ -19,14 +30,18 @@ Generic analytics tell you page views. A calculator site needs to know: who star
 
 ## Run
 ```
-TOKEN=choose-a-long-random-string SECRET=another-random-string node --no-warnings server.mjs   # Node 22.5+
+TOKEN=$(openssl rand -hex 24) SECRET=$(openssl rand -hex 24) TRUST_PROXY=1 node --no-warnings server.mjs   # Node 22.5+
 ```
-Settings (environment variables):
+The server refuses to start unless `TOKEN` and `SECRET` are each at least 16 characters and different. There are no defaults.
+
 | Variable | Default | Meaning |
 |---|---|---|
-| `TOKEN` | random, printed at start | Required for the dashboard data, `/api/stats` and `/export.csv`. Send `Authorization: Bearer TOKEN`, or open `/?site=ID&token=TOKEN` once (the page keeps it for the tab and removes it from the address bar). |
-| `SECRET` | `dev` | Salt for the daily visitor hash. Set it. |
-| `SITES` | any | Comma list of site ids to accept, for example `SITES=my-site`. |
+| `TOKEN` | required | Needed for `/api/stats` and `/export.csv`, sent only as `Authorization: Bearer TOKEN`. It is never accepted in a URL. The dashboard asks for it and keeps it in `sessionStorage` for that tab. |
+| `SECRET` | required | Salt for the daily visitor hash. |
+| `TRUST_PROXY` | off | Set to `1` only behind a proxy that sets `X-Forwarded-For` itself. Otherwise the socket address is used and the header is ignored. |
+| `RATE_PER_MIN` | 120 | Events accepted per client address per minute on `/e`; over that gets 429. |
+| `FIELDS`, `OFFERS` | learn up to 30 per site | Allowed values for the `field` and `offer` properties. Anything else is stored as `(other)`. |
+| `SITES` | any | Comma list of site ids to accept. |
 | `EXTRA_EVENTS` | none | Extra event names to accept besides the built-in six. |
 | `RETENTION_DAYS` | 90 | Events older than this are deleted at start and hourly. |
 | `CPC` | 0.5 | Assumed USD value of one offer click (an estimate, not income). |
@@ -42,23 +57,25 @@ Accepted events: `pageview` (automatic), `calc_start` (automatic on the first in
 - Numeric properties: only numbers or numeric strings are kept, and only as a range (5200 becomes `5000+`, negatives become `negative`). Any other value is dropped. Text is kept only for `field` and `offer`, limited to letters, digits and a few symbols, 40 characters. At most 8 properties per event.
 
 ## Funnel
-The funnel is ordered per visitor and page: a visitor counts at "Started" only if the `calc_start` came after their `pageview`, at "Got result" only if the result came after the start, and at "Clicked offer" only if the click came after the result. Out-of-order events are not counted. A visitor is a daily-rotating hash, so one person on two days counts twice. Earnings use the raw count of offer clicks times `CPC`.
+Ordered per visit. Each `pageview` opens a new visit for that visitor and page. Later events attach to the latest visit: `calc_start` counts, then `calc_result` counts only after a start, then `cta_click` only after a result. Out-of-order events are ignored. Two visits by the same person on the same day are two visits, not one merged funnel. The visitor id is a daily-rotating hash, so the same person on two days counts as two visitors. Earnings use the raw count of offer clicks times `CPC`.
+
+`field_exit` records the last field touched when a visitor who started leaves without a result. It is sent when the page is unloaded (`pagehide`), or when the tab has stayed hidden for 30 seconds. Switching tabs and coming back is not an exit. Limit: a mobile browser that kills a backgrounded tab before the 30 seconds pass sends nothing, so exits are undercounted there.
 
 ## Privacy, retention and hosting logs
 - Stored per event: time, site id, page path, event name, referrer host, mobile or desktop, the daily visitor hash, and the allowlisted properties above. No IP address, user agent, cookie or free text is stored.
 - The visitor hash uses the IP and user agent only in memory, salted with `SECRET` and the date.
 - Events are deleted after `RETENTION_DAYS`.
 - The server writes no access log. Your reverse proxy, CDN or host probably does and will contain IP addresses: set its retention, or turn it off for `/e`.
-- Do not expose the server without HTTPS and a `TOKEN`. The collection endpoint `/e` is open by design (browsers post to it) and is limited by size, event allowlist, path and site checks; it has no rate limit, so rate-limit it at your proxy.
-- Dashboard output is HTML-escaped and served with a strict Content-Security-Policy. CSV cells starting with `=`, `+`, `-` or `@` are prefixed so spreadsheets do not run them.
+- The collection endpoint `/e` is open by design (browsers post to it). It cuts off any body over 4 KB while reading, checks the event name, site id and path, and rate-limits per client address (`RATE_PER_MIN`). The limiter is in memory and per process; for real abuse protection also rate-limit at your proxy or CDN. Use HTTPS in front.
+- Dashboard output is HTML-escaped and served with a strict Content-Security-Policy: `script-src 'self'` and `style-src 'self'` (the dashboard has no inline script or style blocks; only style attributes for bar widths are allowed). CSV cells starting with `=`, `+`, `-` or `@` are prefixed so spreadsheets do not run them.
 
-Test: `npm test` (15 checks: ordered funnel, ranges, numeric strings, bots, auth, escaping).
+Test: `npm test` (28 checks: per-visit funnel, ranges, numeric strings, allowlists, bots, auth, token-not-in-URL, CSP, body size limit, rate limit, required secrets, retention, tab-switch exit logic).
 
 ## Helper scripts
 - `preview_proxy.py`: mirrors a live site locally and swaps its Umami script for CalcPulse, so you can test without changing the site.
 - `qa_sweep.py`: drives real Chrome (remote debugging) through your calculator pages, types into the first field and reports which pages produce a result. Needs `websocket-client`.
 
 ## Status and limits
-Early (v0.3). Tested with a smoke test and a sweep of 12 calculator pages on desktop and mobile emulation. Dashboard, stats and CSV need a token. No rate limit on `/e`. Obvious bots (bot, crawler, headless, curl and similar user agents) are dropped; set ALLOW_BOTS=1 to keep them, for example when testing with headless Chrome. field_exit also fires on tab hide, not only page unload. Revenue figures are estimates from the payout you configure.
+Early (v0.4). Tested with a smoke test and a sweep of 12 calculator pages on desktop and mobile emulation. Obvious bots (bot, crawler, headless, curl and similar user agents) are dropped; set ALLOW_BOTS=1 to keep them, for example when testing with headless Chrome. Exits are undercounted on mobile browsers that kill background tabs. Revenue figures are estimates from the payout you configure.
 
 MIT licensed.
