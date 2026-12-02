@@ -370,6 +370,10 @@ const idSeg = x => /%(25)*(40|3f|23|3d|26|2f|5c)|%ef%bc%(a0|9f|83|9d|86)|[\uFF20
 const PATH_MASK_AFTER = process.env.PATH_MASK_AFTER ? process.env.PATH_MASK_AFTER.split(',').map(x => x.trim().replace(/^\/|\/$/g, '')).filter(Boolean) : [];
 // With PATH_ALLOW=* , PATH_DEPTH=1 would keep only the first segment (/users/jane/loans -> /users); default 0 keeps full paths.
 const PATH_DEPTH = Math.floor(numEnv('PATH_DEPTH', 0));
+// Segments are decoded (up to 4 rounds of percent-decoding) and NFKC-normalized before a second id check, so compatibility forms
+// such as U+FE6B (small @), fullwidth digits and doubly encoded separators are caught. A malformed escape just skips the decoded check.
+const decodedForm = x => { let y = x; for (let i = 0; i < 4; i++) { try { const d = decodeURIComponent(y); if (d === y) break; y = d; } catch { break; } } return y.normalize('NFKC'); };
+const idSegAny = x => idSeg(x) || (x.includes('%') || /[^\x00-\x7f]/.test(x)) && (y => idSeg(y) || /[@?#=&\\/]/.test(y))(decodedForm(x));
 const redactPath = p => {
   if (p === '/(other)') return p;
   if (!PATH_ALLOW && !PATH_ALLOW_ALL) return '/(other)';
@@ -377,7 +381,7 @@ const redactPath = p => {
   if (PATH_ALLOW_ALL && PATH_DEPTH) p = '/' + p.split('/').filter(Boolean).slice(0, PATH_DEPTH).join('/');
   if (!PATH_REDACT && !PATH_MASK_AFTER.length) return p;
   const seg = p.split('/'); // PATH_MASK_AFTER stays active with PATH_REDACT=0; only the id pattern check is switched off
-  return seg.map((x, i) => i > 0 && PATH_MASK_AFTER.includes(seg[i - 1]) && x ? ':name' : PATH_REDACT && idSeg(x) ? ':id' : x).join('/');
+  return seg.map((x, i) => i > 0 && PATH_MASK_AFTER.includes(seg[i - 1]) && x ? ':name' : PATH_REDACT && idSegAny(x) ? ':id' : x).join('/');
 };
 const sitePaths = new Map(); // 'site|day' -> Set of paths seen today (the cap expires every UTC day)
 const pathKey = (site, path) => {
@@ -796,7 +800,7 @@ http.createServer((q, r) => {
   if (u.pathname == '/api/health') {
     let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return r.end(JSON.stringify({ ok: true, version: '0.21.7', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, loop_lag_ms: { p99: +(loopLag.percentile(99) / 1e6).toFixed(1), max: +(loopLag.max / 1e6).toFixed(1) }, counters: C }));
+    return r.end(JSON.stringify({ ok: true, version: '0.21.8', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, loop_lag_ms: { p99: +(loopLag.percentile(99) / 1e6).toFixed(1), max: +(loopLag.max / 1e6).toFixed(1) }, counters: C }));
   }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);

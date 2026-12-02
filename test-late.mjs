@@ -243,15 +243,15 @@ const H={authorization:'Bearer '+SEC.TOKEN};
  check('PATH_REDACT=0 keeps encoded paths as sent (documented limit: the pattern check is off), but a real query string still becomes /(other) and no decoded email appears',[off.includes('/u/jane%40example.com'),off.includes('/u/JANE%40EXAMPLE.COM'),off.includes('/(other)'),off.some(x=>x.includes('?')||x.includes('@'))],[true,true,true,false]);
 }
 // ---- v0.21.7: encoded slashes and unusual identifiers under the real PATH_ALLOW settings (allow-list and *), with PATH_REDACT on and off
-{const un=['/loan%2Fjane','/loan%2fjane','/loan%252Fjane','/loan/jane%40example.com','/loan/jane%25252540example.com','/loan/jane%EF%BC%A0example.com','/loan/jane%ef%bc%a0example.com','/loan/jane\uFF20example.com','/loan/jane@example.com','/loan%5Cjane','/loan/%E2%80%AEx','/loan/ok','/mortgage/ok','/Users%2FJane','/loan/%EF%BC%9Fa'];
+{const un=['/loan%2Fjane','/loan%2fjane','/loan%252Fjane','/loan/jane%40example.com','/loan/jane%25252540example.com','/loan/jane%EF%BC%A0example.com','/loan/jane%ef%bc%a0example.com','/loan/jane\uFF20example.com','/loan/jane@example.com','/loan%5Cjane','/loan/%E2%80%AEx','/loan/ok','/mortgage/ok','/Users%2FJane','/loan/%EF%BC%9Fa','/loan/jane%EF%B9%ABexample.com','/loan/%EF%BC%91%EF%BC%92%EF%BC%93%EF%BC%94%EF%BC%95','/loan/50%25-off'];
  const runUn=async(port,allow,red)=>{const p=await boot(port,{...SEC,PATH_ALLOW:allow,PATH_REDACT:red,RATE_PER_MIN:'1000',SITE_RATE_PER_MIN:'1000'});
   for(const u of un)await fetch('http://127.0.0.1:'+port+'/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'un',u,n:'pageview'})});
   await sleep(400);const s=await (await fetch('http://127.0.0.1:'+port+'/api/stats?site=un',{headers:H})).json();p.kill();return s.pages.map(x=>x.path).sort()};
  const star=await runUn(8121,'*','1'),lst=await runUn(8122,'/loan,/mortgage','1'),off=await runUn(8123,'/loan,/mortgage','0');
- const leak=/jane|example|%40|%2540|%ef%bc|%2f|%5c|\uFF20|@/i;
- check('PATH_ALLOW=* with redaction on: encoded slashes, triple-encoded @ and fullwidth @ (UTF-8 and raw) never reach storage; raw @ is rejected to /(other)',[star,leak.test(star.join(' '))],[['/(other)','/:id','/loan/%E2%80%AEx','/loan/:id','/loan/ok','/mortgage/ok'],false]);
- check('PATH_ALLOW list with redaction on: same inputs, nothing identifying stored; encoded-slash prefixes do not match the allow-list',[lst,leak.test(lst.join(' '))],[['/(other)','/loan/%E2%80%AEx','/loan/:id','/loan/ok','/mortgage/ok'],false]);
- check('PATH_ALLOW list with PATH_REDACT=0: encoded paths under an allowed prefix ARE retained as sent (documented); raw @ and raw fullwidth characters are still rejected',[off.includes('/loan/jane%40example.com'),off.includes('/loan/jane%25252540example.com'),off.includes('/loan/jane%EF%BC%A0example.com'),off.some(x=>/@|\uFF20/.test(x))],[true,true,true,false]);
+ const leak=/jane|example|%40|%2540|%ef%bc|%ef%b9|%2f|%5c|\uFF20|@/i;
+ check('PATH_ALLOW=* with redaction on: encoded slashes, triple-encoded @, fullwidth @ (UTF-8 and raw), U+FE6B small @ and fullwidth digits (NFKC); an ordinary %25 name is kept; never reach storage; raw @ is rejected to /(other)',[star,leak.test(star.join(' '))],[['/(other)','/:id','/loan/%E2%80%AEx','/loan/50%25-off','/loan/:id','/loan/ok','/mortgage/ok'],false]);
+ check('PATH_ALLOW list with redaction on: same inputs, nothing identifying stored; encoded-slash prefixes do not match the allow-list',[lst,leak.test(lst.join(' '))],[['/(other)','/loan/%E2%80%AEx','/loan/50%25-off','/loan/:id','/loan/ok','/mortgage/ok'],false]);
+ check('PATH_ALLOW list with PATH_REDACT=0: encoded paths under an allowed prefix ARE retained as sent (documented); raw @ and raw fullwidth characters are still rejected',[off.includes('/loan/jane%40example.com'),off.includes('/loan/jane%25252540example.com'),off.includes('/loan/jane%EF%BC%A0example.com'),off.includes('/loan/jane%EF%B9%ABexample.com'),off.some(x=>/@|\uFF20/.test(x))],[true,true,true,true,false]);
 }
 // ---- v0.21.5: PATH_MASK_AFTER stays active when PATH_REDACT=0 (only the id-pattern check is off)
 {const pr0=await boot(8129,{...SEC,PATH_REDACT:'0',PATH_MASK_AFTER:'/users,customers'});
@@ -277,6 +277,7 @@ const H={authorization:'Bearer '+SEC.TOKEN};
 {const dbn='/tmp/cp-test-bootnum-'+Date.now()+'.db';
  const pn=spawnSync('node',['--no-warnings','--experimental-sqlite','server.mjs'],{env:{...process.env,PORT:'8152',DB:dbn,BOOT_LOCK_WAIT_S:'abc',BUSY_TIMEOUT_MS:'-5',...SEC},encoding:'utf8',timeout:2500,killSignal:'SIGKILL'});
  check('invalid BOOT_LOCK_WAIT_S / BUSY_TIMEOUT_MS fall back to defaults with a warning',[/BOOT_LOCK_WAIT_S="abc" is not a number/.test(pn.stderr),/BUSY_TIMEOUT_MS="-5" is not a number/.test(pn.stderr)],[true,true]);}
+check('dashboard says plainly (EN and AR) that nothing is a verified conversion, that calculations and clicks are browser-reported and that $ figures are estimates',(()=>{const j=fs.readFileSync('dash.js','utf8');return[j.includes('There are no verified conversions here'),j.includes('browser-reported counts'),j.includes('estimates (clicks x an assumed payout)'),j.includes('لا توجد هنا تحويلات موثّقة')]})(),[true,true,true,true]);
 check('dashboard script compiles (dash.js, tracker.js)',(()=>{try{new vm.Script(fs.readFileSync('dash.js','utf8'));new vm.Script(fs.readFileSync('tracker.js','utf8'));return true}catch(e){return String(e)}})(),true);
 
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}

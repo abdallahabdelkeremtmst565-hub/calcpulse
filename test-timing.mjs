@@ -40,9 +40,12 @@ const H={authorization:'Bearer '+SEC.TOKEN};
  const hz=await (await fetch('http://127.0.0.1:8138/api/health',{headers:H})).json();
  console.log('  (stats burst took '+dt+' ms, worst health latency '+worst+' ms, loop lag max '+hz.loop_lag_ms.max+' ms, stats statuses '+sc+', event statuses '+[...new Set(ec)])
  if(attempt==0)first={worst,lag:hz.loop_lag_ms.max};
- if(!(worst<600&&hz.loop_lag_ms.max<600)&&attempt==0){pw.kill();await sleep(300);console.log('  (timing bar missed ('+worst+' ms health, '+hz.loop_lag_ms.max+' ms loop lag), retrying once on a fresh server)');continue}
- check('stats in a worker: events stored (204) while stats run, the bounded queue answers 503 beyond '+2+', health stays under 600 ms (one retry of the burst under load), loop lag under 600 ms',[ec.every(c=>c==204),sc.filter(c=>c==200).length>=2,sc.filter(c=>c==503).length>=1,sc.every(c=>c==200||c==503),worst<600,hz.loop_lag_ms.max<600],[true,true,true,true,true,true]);
- pw.kill();check('responsiveness, FIRST attempt (reported even when a retry passes): health and loop lag under a 1000 ms hard ceiling; a first attempt between 600 and 1000 ms is printed as a miss',[first.worst<1000,first.lag<1000],[true,true]);if(first.worst>=600||first.lag>=600)console.log('  (FIRST ATTEMPT OVER THE 600 ms BAR: '+first.worst+' ms health, '+first.lag+' ms loop lag)');break}
+ const over=!(worst<600&&hz.loop_lag_ms.max<600);
+ if(attempt==0&&over){pw.kill();await sleep(300);console.log('  (FIRST ATTEMPT OVER THE 600 ms BAR: '+worst+' ms health, '+hz.loop_lag_ms.max+' ms loop lag. This fails the test. One more run on a fresh server follows only to classify it as a flake or a regression.)');continue}
+ if(attempt==1)console.log('  (classification: the fresh-server rerun gave '+worst+' ms health, '+hz.loop_lag_ms.max+' ms loop lag: '+(over?'REGRESSION, both runs over the bar':'FLAKE, the first run was a slow outlier; still reported as a failure')+')');
+ // the bar applies to the FIRST attempt only; a passing rerun never turns a failed first attempt into a pass
+ check('stats in a worker: events stored (204) while stats run, the bounded queue answers 503 beyond '+2+'; FIRST attempt: health under 600 ms and loop lag under 600 ms (a retry only classifies a miss, it cannot pass it)',[ec.every(c=>c==204),sc.filter(c=>c==200).length>=2,sc.filter(c=>c==503).length>=1,sc.every(c=>c==200||c==503),first.worst<600,first.lag<600],[true,true,true,true,true,true]);
+ pw.kill();break}
 }
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);
