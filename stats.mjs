@@ -47,8 +47,9 @@ export function computeStats(db, s, X) {
   let partial = false, FLOOR = '';
   if (nFun > MAX_FUNNEL_ROWS) {
     partial = true;
-    const t = g("select ts from ev where site=? and " + LIVE + " and " + FN + " order by ts desc limit 1 offset " + (MAX_FUNNEL_ROWS - 1))[0];
-    if (t) FLOOR = " and ts >= " + Number(t.ts);
+    // Total order (ts, then id) so rows with the same timestamp cannot make the cutoff, or the row count, vary.
+    const t = g("select ts, id from ev where site=? and " + LIVE + " and " + FN + " order by ts desc, id desc limit 1 offset " + (MAX_FUNNEL_ROWS - 1))[0];
+    if (t) FLOOR = " and (ts > " + Number(t.ts) + " or (ts = " + Number(t.ts) + " and id >= " + Number(t.id) + "))";
   }
   const of = {};
   const O0 = p => of[p] ??= { sess: 0, start: 0, res: 0, cta: 0 };
@@ -144,7 +145,7 @@ export function computeStats(db, s, X) {
     heavyThreshold: heavy,
     clicksWindow: g("select count(*) n from ev where site=? and name='cta_click' and " + LIVE)[0].n,
     clicksFromHeavy: g("select count(*) n from ev where site=? and name='cta_click' and " + LIVE + " and vid in (select vid from ev where site=? and " + LIVE + " group by vid having count(*) > " + heavy + ")", s)[0].n,
-    refused: { visitorCap: C.visitorCapped, dailyCap: C.dropped, perAddressShare: C.ipCapped, rateLimited: C.limited, siteRateLimited: C.siteLimited, unknownSites: C.rejectedSites, rejectedOrigins: C.rejectedOrigins, writeFailures: C.failFast },
+    refused: { visitorCap: C.visitorCapped, dailyCap: C.dropped, perAddressShare: C.ipCapped, rateLimited: C.limited, siteRateLimited: C.siteLimited, unknownSites: C.rejectedSites, rejectedOrigins: C.rejectedOrigins, intakePaused: C.intakePaused, writeFailures: C.writeFailed },
   };
   return JSON.stringify({ intake: 'unverified-browser-events', tot, signals, series, pages, src, dev, buckets, fields, f, ins, cpc: CPC, idwin: VID_RETENTION_DAYS, partial, flood: Date.now() - floodAt < 36e5 });
 }

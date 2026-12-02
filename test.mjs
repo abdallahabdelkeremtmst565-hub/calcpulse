@@ -259,7 +259,7 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  await sleep(300);
  const gold=await (await fetch(G+'/api/stats?site=gold',{headers:H})).json();pgold.kill();
  gold.series=gold.series.map(({d,...rest})=>rest); // dates depend on the day the test runs
- const expected={intake:'unverified-browser-events',tot:{pv:7,visitors:7,uniq:7},signals:{resultsWithoutStart:0,heavyVisitors:0,heavyThreshold:100,clicksWindow:1,clicksFromHeavy:0,refused:{visitorCap:0,dailyCap:0,perAddressShare:0,rateLimited:0,siteRateLimited:0,unknownSites:0,rejectedOrigins:0,writeFailures:0}},series:[{pv:7,calcs:3}],
+ const expected={intake:'unverified-browser-events',tot:{pv:7,visitors:7,uniq:7},signals:{resultsWithoutStart:0,heavyVisitors:0,heavyThreshold:100,clicksWindow:1,clicksFromHeavy:0,refused:{visitorCap:0,dailyCap:0,perAddressShare:0,rateLimited:0,siteRateLimited:0,unknownSites:0,rejectedOrigins:0,intakePaused:0,writeFailures:0}},series:[{pv:7,calcs:3}],
   pages:[{path:'/calc',n:6,v:6,w:6,start:4,calcs:3,clicks:1,use:50,calc:true,clicksW:1,clicksF:1,rev:0.5,revF:0.5,rpk:83.33,vF:6,rpkF:83.33},{path:'/other',n:1,v:1,w:1,start:0,calcs:0,clicks:0,use:0,calc:false,clicksW:0,clicksF:0,rev:0,revF:0,rpk:0,vF:1,rpkF:0}],
   src:[{ref:'(direct)',n:1,calcs:0,use:0,clicks:1},{ref:'bing.com',n:3,calcs:0,use:0,clicks:0},{ref:'google.com',n:3,calcs:3,use:100,clicks:0}],
   dev:[{dev:'desktop',n:4,w:4,c:2},{dev:'mobile',n:3,w:3,c:1}],
@@ -755,16 +755,65 @@ for(const hdr of ['1','0']){
  console.log('  (stats burst took '+dt+' ms, worst health latency '+worst+' ms, loop lag max '+hz.loop_lag_ms.max+' ms, stats statuses '+sc+', event statuses '+[...new Set(ec)])
  check('stats in a worker: events stored (204) while stats run, the bounded queue answers 503 beyond '+2+', health stays under 400 ms, loop lag under 400 ms',[ec.every(c=>c==204),sc.filter(c=>c==200).length>=2,sc.filter(c=>c==503).length>=1,sc.every(c=>c==200||c==503),worst<400,hz.loop_lag_ms.max<400],[true,true,true,true,true,true]);
 }
-// ---- v0.21.1: a worker that dies hard is replaced, its waiters are rejected, busy slots do not leak
-{const pk=await boot(8137,{...SEC,CP_TEST_HOOKS:'1',STATS_QUEUE_MAX:'2',STATS_CACHE_SECONDS:'0'});
+// ---- v0.21.1/2: a worker that dies hard is replaced with backoff, waiters are rejected, slots do not leak, repeated failure gives up
+{const pk=await boot(8137,{...SEC,CP_TEST_HOOKS:'1',STATS_QUEUE_MAX:'2',STATS_CACHE_SECONDS:'0',STATS_WORKER_BACKOFF_MS:'1',STATS_WORKER_MAX_FAILURES:'50'});
  await fetch('http://127.0.0.1:8137/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'wk',u:'/',n:'pageview'})});await sleep(300);
  const st=()=>fetch('http://127.0.0.1:8137/api/stats?site=wk',{headers:H}).then(r=>r.status);
  const before=await st();
- const crashes=[];for(let i=0;i<5;i++)crashes.push(await fetch('http://127.0.0.1:8137/api/stats?site=__crash_worker__',{headers:H}).then(r=>r.status)); // more crashes than queue slots: a leak would turn later calls into 503
- const both=await Promise.all([fetch('http://127.0.0.1:8137/api/stats?site=__crash_worker__',{headers:H}).then(r=>r.status),st()]); // a waiter in flight when the worker dies is rejected, not left hanging
+ const crashes=[];for(let i=0;i<5;i++){crashes.push(await fetch('http://127.0.0.1:8137/api/stats?site=__crash_worker__',{headers:H}).then(r=>r.status));await sleep(150)} // more crashes than queue slots: a leak would turn later calls into 503
+ // two calls in flight when the worker dies: the crash call (the worker waits 200 ms before exiting) and a normal call queued behind it
+ const c1=fetch('http://127.0.0.1:8137/api/stats?site=__crash_worker__',{headers:H}).then(r=>r.status);await sleep(60);
+ const c2=st();const both=[await c1,await c2];
  await sleep(300);
  const after=await st(),hz=await (await fetch('http://127.0.0.1:8137/api/health',{headers:H})).json();pk.kill();
- check('worker death: waiters rejected (500), worker recreated, no slot leak (stats answers 200 after 6 crashes, queue max 2)',[before,crashes.every(c=>c==500),both[0],after,hz.counters.statsWorkerRestarts>=6],[200,true,500,200,true]);
+ check('worker death: both in-flight calls answer 500, worker recreated, no slot leak (stats answers 200 after 6 crashes, queue max 2)',[before,crashes.every(c=>c==500),both,after,hz.counters.statsWorkerRestarts>=6],[200,true,[500,500],200,true]);
+}
+{const pg=await boot(8136,{...SEC,CP_TEST_HOOKS:'1',CP_TEST_WORKER_FAIL:'1',STATS_WORKER_BACKOFF_MS:'5',STATS_WORKER_MAX_FAILURES:'3',STATS_WORKER_COOLDOWN_S:'600'});
+ const ev1=await fetch('http://127.0.0.1:8136/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'wg',u:'/',n:'pageview'})}).then(r=>r.status);
+ await sleep(800);
+ const s1=await fetch('http://127.0.0.1:8136/api/stats?site=wg',{headers:H}),sb=await s1.json().catch(()=>({}));
+ const ev2=await fetch('http://127.0.0.1:8136/e',{method:'POST',headers:{'user-agent':'t2'},body:JSON.stringify({s:'wg',u:'/',n:'pageview'})}).then(r=>r.status);
+ const hg=await (await fetch('http://127.0.0.1:8136/api/health',{headers:H})).json();pg.kill();
+ check('worker that fails at start-up: restarts with backoff, gives up after the failure limit, stats answer 503, event intake keeps working',[s1.status,s1.headers.get('retry-after'),ev1,ev2,hg.counters.statsWorkerGaveUp,hg.counters.statsWorkerRestarts],[503,'60',204,204,1,3]);
+}
+// ---- v0.21.2: counters that say what happened, deterministic funnel cutoff on timestamp ties, CORS on early drops
+{const dbc='/tmp/cp-test-cnt-'+Date.now()+'.db';
+ const pc=await boot(8135,{...SEC,WRITE_FAIL_PAUSE_S:'600',RATE_PER_MIN:'5',ORIGINS:'https://ok.example'},dbc);await sleep(300);
+ const P=(ua,h={})=>fetch('http://127.0.0.1:8135/e',{method:'POST',headers:{'user-agent':ua,origin:'https://ok.example',...h},body:JSON.stringify({s:'cn',u:'/',n:'pageview'})});
+ const lk=new DatabaseSync(dbc);lk.exec('begin immediate');
+ const a=await P('a'),b=await P('b'),c=await P('c');lk.exec('rollback');lk.close();
+ const cors403=await P('x',{origin:'https://evil.example'});
+ const big=await fetch('http://127.0.0.1:8135/e',{method:'POST',headers:{'user-agent':'big',origin:'https://ok.example'},body:'x'.repeat(9000)});
+ const lim=await P('lim');
+ const hc=await (await fetch('http://127.0.0.1:8135/api/health',{headers:H})).json();pc.kill();
+ check('counters: the failing row counts as a write failure, drops while paused are intakePaused not dailyCap',[a.status,b.status,c.status,hc.counters.writeFailed,hc.counters.intakePaused,hc.counters.dropped],[500,202,202,1,2,0]);
+ check('early 403, 413 and 429 answers carry the CORS header',[cors403.status,cors403.headers.get('access-control-allow-origin'),big.status,big.headers.get('access-control-allow-origin'),lim.status,lim.headers.get('access-control-allow-origin')],[403,'*',413,'*',429,'*']);
+}
+{const dbt='/tmp/cp-test-ties-'+Date.now()+'.db';
+ {const d=new DatabaseSync(dbt);d.exec('create table ev(id integer primary key,ts integer,site text,path text,name text,ref text,dev text,vid text,props text,vis text)');
+  const ins=d.prepare('insert into ev(ts,site,path,name,ref,dev,vid,props,vis) values(?,?,?,?,?,?,?,?,?)');const now=Date.now()-1000;
+  d.exec('begin');for(let i=0;i<30;i++)ins.run(now,'tie','/p','pageview','x','desktop','tv'+i,null,'v'+i);d.exec('commit');d.close()}
+ const pt2=await boot(8134,{...SEC,MAX_FUNNEL_ROWS:'10'},dbt);
+ const a=await (await fetch('http://127.0.0.1:8134/api/stats?site=tie',{headers:H})).json(),b=await (await fetch('http://127.0.0.1:8134/api/stats?site=tie',{headers:H})).json();pt2.kill();
+ check('funnel budget with 30 events on one timestamp: exactly the 10 newest by (ts, id) are read, same every time, flagged partial',[a.f.pv,b.f.pv,a.partial],[10,10,true]);
+}
+// ---- v0.21.2: WAL with an active reader (checkpoint cannot truncate, nothing breaks) and a consistent online backup
+{const dbw='/tmp/cp-test-walrd-'+Date.now()+'.db',bk='/tmp/cp-test-walbk-'+Date.now()+'.db';
+ {const d=new DatabaseSync(dbw);d.exec('create table ev(id integer primary key,ts integer,site text,path text,name text,ref text,dev text,vid text,props text,vis text)');
+  const ins=d.prepare('insert into ev(ts,site,path,name,ref,dev,vid,props,vis) values(?,?,?,?,?,?,?,?,?)');d.exec('begin');
+  for(let i=0;i<200;i++)ins.run(Date.now()-40*864e5,'wr','/p','pageview','x','desktop','OLDVID'+i,null,'v'+i);d.exec('commit');d.close()}
+ const rd=new DatabaseSync(dbw);rd.exec('pragma journal_mode=wal');rd.exec('begin');const before=rd.prepare('select count(*) n from ev').get().n; // an open read transaction pins the WAL
+ const pr=await boot(8133,{...SEC,RETENTION_DAYS:'30'},dbw); // start-up maintenance deletes the 200 old rows while the reader is open
+ const post=i=>fetch('http://127.0.0.1:8133/e',{method:'POST',headers:{'user-agent':'w'+i},body:JSON.stringify({s:'wr',u:'/',n:'pageview',i:'walvisitor'+i+'abcdef'})}).then(r=>r.status);
+ const codes=[];for(let i=0;i<20;i++)codes.push(await post(i));await sleep(300);
+ const stillSeen=rd.prepare('select count(*) n from ev').get().n; // the reader keeps its snapshot
+ rd.exec('commit');
+ // online backup while the server keeps writing: VACUUM INTO gives a consistent copy
+ const inflight=[];for(let i=20;i<40;i++)inflight.push(post(i));
+ const src=new DatabaseSync(dbw);src.exec("vacuum into '"+bk+"'");src.close();await Promise.all(inflight);await sleep(300);
+ const copy=new DatabaseSync(bk);const ic=copy.prepare('pragma integrity_check').get().integrity_check,nb=copy.prepare("select count(*) n from ev where site='wr'").get().n;copy.close();
+ const hz=await (await fetch('http://127.0.0.1:8133/api/health',{headers:H})).json();pr.kill();
+ check('WAL with an active reader: events stored, reader keeps its snapshot, no maintenance failure; online backup is consistent (integrity ok, 20..40 events)',[codes.every(c=>c==204),before,stillSeen,hz.counters.maintainFailed||0,ic,nb>=20&&nb<=40],[true,200,200,0,'ok',true]);
 }
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);

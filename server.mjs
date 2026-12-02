@@ -74,7 +74,7 @@ import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { Worker } from 'node:worker_threads';
 // Event-loop delay since start (database calls run on this thread), shown in /api/health as loop_lag_ms.
 const loopLag = monitorEventLoopDelay({ resolution: 10 }); loopLag.enable();
-const C = { visitorCapped: 0, bots: 0, invalid: 0, pathsCompacted: 0, refsCapped: 0, pathsCapped: 0, refsCompacted: 0, vacuums: 0, ipCapped: 0, limited: 0, siteLimited: 0, rejectedSites: 0, rejectedOrigins: 0, dropped: 0, slowStats: 0, maxStatsMs: 0, failFast: 0};
+const C = { intakePaused: 0, writeFailed: 0, visitorCapped: 0, bots: 0, invalid: 0, pathsCompacted: 0, refsCapped: 0, pathsCapped: 0, refsCompacted: 0, vacuums: 0, ipCapped: 0, limited: 0, siteLimited: 0, rejectedSites: 0, rejectedOrigins: 0, dropped: 0, slowStats: 0, maxStatsMs: 0, failFast: 0};
 // Intake accepts up to 10x MAX_REFS_PER_DAY distinct hosts per day (a soft ceiling that
 // bounds growth); the hourly compaction (compactRefs) then keeps only the top
 // MAX_REFS_PER_DAY by traffic, established hosts first, and folds the rest into
@@ -482,6 +482,8 @@ let queue = [], flushing = false;
 // (database write failed, 500) or `dropped; reason=...`, so a sender can tell a stored event
 // from one the server refused (stored is 204, dropped is 202).
 const STATUS_HDR = process.env.EVENT_STATUS_HEADER !== '0'; // on by default; EVENT_STATUS_HEADER=0 turns it off
+// CORS on every answer to /e (also the early 403, 413 and 429), so a browser page can read the status and reason.
+const CORS = { 'access-control-allow-origin': '*' };
 const sh = v => STATUS_HDR ? { 'x-calcpulse-event': v, 'access-control-expose-headers': 'x-calcpulse-event' } : {};
 const done = (r, ok) => {
   if (ok) r.writeHead(204, { 'access-control-allow-origin': '*', ...sh('stored') });
@@ -503,13 +505,14 @@ const flush = () => {
   let failFast = false;
   for (const [row, r] of batch) { // the batch failed: find out which rows really fail
     release(row[1]);
-    if (failFast) { C.failFast++; done(r, false); continue; }
+    if (failFast) { C.failFast++; C.writeFailed++; done(r, false); continue; }
     try { INS.run(...row); bumpDay(row[1]); done(r, true); }
     catch (e) {
       console.error('db write failed:', e.code || e.message);
       // Disk full or locked: every other row would fail the same way. Answer the rest at once
       // and pause intake (like the size cap) for WRITE_FAIL_PAUSE_S seconds.
       if (FATAL.test(String(e.code || '') + ' ' + String(e.message || ''))) { failFast = true; dbFull = true; failUntil = Date.now() + Number(process.env.WRITE_FAIL_PAUSE_S || 60) * 1000; console.error('Disk or lock error: intake paused for a minute.'); setTimeout(checkDbSize, Number(process.env.WRITE_FAIL_PAUSE_S || 60) * 1000 + 50).unref(); }
+      C.writeFailed++; // the row that failed counts too
       done(r, false);
     }
   }
@@ -523,20 +526,20 @@ const dropped = (r, why) => {
 const enqueue = (row, r) => { pending.set(row[1], (pending.get(row[1]) || 0) + 1); queue.push([row, r]); if (!flushing) { flushing = true; setImmediate(flush); } };
 function handleEvent(q, r) {
   const ip = clientIp(q);
-  if (limited(ip)) { C.limited++; r.writeHead(429, { 'retry-after': '60', ...sh('dropped; reason=rate-limit') }); return r.end(); }
+  if (limited(ip)) { C.limited++; r.writeHead(429, { ...CORS, 'retry-after': '60', ...sh('dropped; reason=rate-limit') }); return r.end(); }
   if (ORIGINS) {
     let o = '';
     try { o = normOrigin(String(q.headers.origin || '')) } catch {}
-    if (!ORIGINS.has(o)) { C.rejectedOrigins++; r.writeHead(403, sh('dropped; reason=origin')); return r.end(); }
+    if (!ORIGINS.has(o)) { C.rejectedOrigins++; r.writeHead(403, { ...CORS, ...sh('dropped; reason=origin') }); return r.end(); }
   }
   // Fast reject before reading when the client declares a too-large body.
-  if (Number(q.headers['content-length'] || 0) > MAXBODY) { r.writeHead(413, { connection: 'close', ...sh('dropped; reason=too-large') }); return r.end(); }
+  if (Number(q.headers['content-length'] || 0) > MAXBODY) { r.writeHead(413, { ...CORS, connection: 'close', ...sh('dropped; reason=too-large') }); return r.end(); }
 
   let body = '', size = 0, dead = false;
   q.on('data', chunk => {
     if (dead) return;
     size += chunk.length;
-    if (size > MAXBODY) { dead = true; r.writeHead(413, { connection: 'close', ...sh('dropped; reason=too-large') }); r.end(); q.destroy(); return; }
+    if (size > MAXBODY) { dead = true; r.writeHead(413, { ...CORS, connection: 'close', ...sh('dropped; reason=too-large') }); r.end(); q.destroy(); return; }
     body += chunk;
   });
   q.on('end', () => {
@@ -554,7 +557,7 @@ function handleEvent(q, r) {
       if (siteLimited(site)) { C.siteLimited++; floodAt = Date.now(); limitedSite = true; why = 'site-rate'; throw 0; }
       let path = /^\/[\w\-./%~]{0,119}$/.test(String(j.u)) ? String(j.u) : '/(other)';
       path = pathKey(site, redactPath(path));
-      if (dbFull || reserved(site) >= capFor(site)) { C.dropped++; floodAt = Date.now(); why = dbFull ? 'intake-paused' : 'daily-cap'; throw 0; }
+      if (dbFull || reserved(site) >= capFor(site)) { if (dbFull) C.intakePaused++; else C.dropped++; floodAt = Date.now(); why = dbFull ? 'intake-paused' : 'daily-cap'; throw 0; }
       if (ipOver(site, ip)) { C.ipCapped++; floodAt = Date.now(); why = 'address-share'; throw 0; }
       const vid = crypto.createHash('sha256').update(salt() + ip + (q.headers['user-agent'] || '')).digest('hex').slice(0, 12);
       if (visitorOver(site, vid)) { C.visitorCapped++; why = 'visitor-cap'; throw 0; }
@@ -579,7 +582,7 @@ function handleEvent(q, r) {
       const props = Object.keys(P).length ? JSON.stringify(P) : null;
       row = [Date.now(), site, path, j.n, refKey(site, ref || '(direct)'), Number(j.w) < 640 ? 'mobile' : 'desktop', vid, props, vis, countryOf(q)];
     } catch (e) {}
-    if (limitedSite) { r.writeHead(429, { 'retry-after': '60', ...sh('dropped; reason=site-rate') }); return r.end(); }
+    if (limitedSite) { r.writeHead(429, { ...CORS, 'retry-after': '60', ...sh('dropped; reason=site-rate') }); return r.end(); }
     // Invalid or filtered events get 202 with status dropped (nothing to retry). A failed database
     // write gets 500 so the failure is visible and logged.
     if (row) {
@@ -598,25 +601,61 @@ const statsCache = new Map(); // site -> { t, body }
 // The queue is bounded: STATS_QUEUE_MAX stats calls in flight or waiting, the rest get 503 with retry-after.
 const STATS_QUEUE_MAX = Math.max(1, Math.floor(numEnv('STATS_QUEUE_MAX', 4)));
 let statsWorkerBusy = 0, statsSeq = 0; const statsWait = new Map();
-let statsWorker;
-// Every waiter is rejected and the worker is recreated when it dies (error or exit), so busy slots never leak.
-const failWaiters = e => { for (const [, w] of statsWait) w[1](e); statsWait.clear(); };
+let statsWorker = null, statsFails = 0, statsDownUntil = 0, statsRestartTimer = null;
+const STATS_BACKOFF_MS = Math.max(1, Math.floor(numEnv('STATS_WORKER_BACKOFF_MS', 100)));     // first restart delay, doubled per failure up to 5 s
+const STATS_MAX_FAILS = Math.max(1, Math.floor(numEnv('STATS_WORKER_MAX_FAILURES', 5)));       // consecutive failures (no successful call between) before giving up for a while
+const STATS_COOLDOWN_MS = Math.max(1, numEnv('STATS_WORKER_COOLDOWN_S', 60)) * 1000;          // after giving up, stats answer 503 for this long, then one new attempt
+const STATS_TIMEOUT_MS = Math.max(1, numEnv('STATS_TIMEOUT_S', 120)) * 1000;                   // a stats call that takes longer is failed and the worker replaced
+// Every waiter is rejected and the worker is recreated when it dies (error, exit, start-up failure), so busy slots never leak.
+const failWaiters = e => { for (const [, w] of statsWait) { clearTimeout(w[2]); w[1](e); } statsWait.clear(); };
+const scheduleStatsWorker = () => {
+  if (statsRestartTimer) return;
+  statsFails++;
+  C.statsWorkerRestarts = (C.statsWorkerRestarts || 0) + 1;
+  let delay = Math.min(5000, STATS_BACKOFF_MS * 2 ** (statsFails - 1));
+  if (statsFails >= STATS_MAX_FAILS) {
+    C.statsWorkerGaveUp = (C.statsWorkerGaveUp || 0) + 1;
+    statsDownUntil = Date.now() + STATS_COOLDOWN_MS; delay = STATS_COOLDOWN_MS; statsFails = STATS_MAX_FAILS - 1; // one new attempt after the cool-off
+    console.error('stats worker failed ' + STATS_MAX_FAILS + ' times in a row: stats answer 503 for ' + Math.round(STATS_COOLDOWN_MS / 1000) + ' s');
+  }
+  statsRestartTimer = setTimeout(() => { statsRestartTimer = null; startStatsWorker(); }, delay);
+  statsRestartTimer.unref();
+};
 const startStatsWorker = () => {
-  const w = new Worker(new URL('./stats-worker.mjs', import.meta.url), { workerData: { dbPath: process.env.DB || 'calcpulse.db' } });
+  let w;
+  try {
+    w = new Worker(new URL('./stats-worker.mjs', import.meta.url), { workerData: { dbPath: process.env.DB || 'calcpulse.db' } });
+  } catch (e) { console.error('stats worker could not start:', e.message); statsWorker = null; failWaiters(e); return scheduleStatsWorker(); }
   w.unref();
-  w.on('message', m => { const x = statsWait.get(m.id); if (!x) return; statsWait.delete(m.id); m.error ? x[1](new Error(m.error)) : x[0](m); });
-  w.on('error', e => { console.error('stats worker error:', e.message); failWaiters(e); });
+  w.on('message', m => {
+    statsFails = 0; // a working worker clears the failure streak
+    const x = statsWait.get(m.id); if (!x) return;
+    statsWait.delete(m.id); clearTimeout(x[2]);
+    m.error ? x[1](new Error(m.error)) : x[0](m);
+  });
+  w.on('error', e => console.error('stats worker error:', e.message)); // an 'exit' always follows
   w.on('exit', code => {
     if (statsWorker !== w) return;
-    console.error('stats worker exited (code ' + code + '); starting a new one');
+    console.error('stats worker exited (code ' + code + ')');
+    statsWorker = null;
     failWaiters(new Error('stats worker exited'));
-    C.statsWorkerRestarts = (C.statsWorkerRestarts || 0) + 1;
-    startStatsWorker();
+    scheduleStatsWorker();
   });
   statsWorker = w;
 };
 startStatsWorker();
-const statsCall = msg => new Promise((res, rej) => { const id = ++statsSeq; statsWait.set(id, [res, rej]); statsWorker.postMessage({ id, ...msg }); });
+const statsCall = msg => new Promise((res, rej) => {
+  if (!statsWorker) return rej(new Error('stats worker unavailable'));
+  const id = ++statsSeq;
+  const w = statsWorker;
+  const timer = setTimeout(() => { // stuck call: fail it and replace the worker (its 'exit' handler restarts it)
+    if (!statsWait.has(id)) return;
+    statsWait.delete(id); rej(new Error('stats timed out')); w.terminate().catch(() => {});
+  }, STATS_TIMEOUT_MS);
+  statsWait.set(id, [res, rej, timer]);
+  try { w.postMessage({ id, ...msg }); }
+  catch (e) { statsWait.delete(id); clearTimeout(timer); rej(e); }
+});
 function handleStats(q, r, u) {
   const s = u.searchParams.get('site') || '';
   const hit = STATS_TTL > 0 && statsCache.get(s);
@@ -624,6 +663,7 @@ function handleStats(q, r, u) {
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     return r.end(hit.body);
   }
+  if (!statsWorker && Date.now() < statsDownUntil) { r.writeHead(503, { 'retry-after': '60', 'content-type': 'application/json', 'cache-control': 'no-store' }); return r.end(JSON.stringify({ error: 'stats unavailable: the stats worker keeps failing, see the server log' })); }
   if (statsWorkerBusy >= STATS_QUEUE_MAX) { r.writeHead(503, { 'retry-after': '5', 'content-type': 'application/json', 'cache-control': 'no-store' }); return r.end(JSON.stringify({ error: 'stats busy, retry shortly' })); }
   const heavy = Math.floor(numEnv('SUSPECT_EVENTS_PER_VISITOR', 100)); // inlined into SQL, so it must be a plain integer
   statsWorkerBusy++;
@@ -637,7 +677,7 @@ function handleStats(q, r, u) {
   }, e => {
     statsWorkerBusy--;
     console.error('stats failed:', e.message);
-    r.writeHead(500, { 'content-type': 'application/json', 'cache-control': 'no-store' }); r.end(JSON.stringify({ error: 'stats failed' }));
+    r.writeHead(/unavailable/.test(e.message) ? 503 : 500, { 'content-type': 'application/json', 'cache-control': 'no-store', 'retry-after': '5' }); r.end(JSON.stringify({ error: 'stats failed' }));
   });
 }
 
@@ -651,6 +691,8 @@ function handleStats(q, r, u) {
 //   country     2-letter code when COUNTRY_HEADER is configured, else empty (CSV) / null (JSON)
 // Only events inside the visitor-id retention window with a live id are exported.
 const EXPORT_COLUMNS = ['session_id', 'event', 'path', 'ts', 'country'];
+const EXPORTS_MAX = Math.max(1, Math.floor(numEnv('EXPORTS_MAX', 2))); // exports running at once; more get 503
+let exportsActive = 0;
 function handleEventExport(q, r, u) {
   const p = u.searchParams, s = p.get('site') || '';
   const bad = (code, msg) => { r.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); r.end(JSON.stringify({ error: msg })); };
@@ -663,8 +705,12 @@ function handleEventExport(q, r, u) {
   const cap = Number(process.env.EXPORT_MAX_ROWS || 200000);
   const limit = Math.min(cap, Math.max(1, Number(p.get('limit') || 10000) || 10000));
   const live = Date.now() - VID_RETENTION_DAYS * 864e5;
-  const rows = db.prepare("select id, ts, name, path, vid, cc from ev where site=? and id>? and ts>=? and ts<=? and vid is not null and vid not like 'erased-%' order by id limit ?")
-    .all(s, after, Math.max(from ?? 0, live), to ?? Date.now() + 864e5, limit + 1);
+  if (exportsActive >= EXPORTS_MAX) return bad(503, 'too many exports running, retry shortly');
+  exportsActive++;
+  // The query runs in the worker thread; only formatting happens here.
+  statsCall({ op: 'events', args: [s, after, Math.max(from ?? 0, live), to ?? Date.now() + 864e5, limit + 1] }).then(res => { exportsActive--; sendEvents(res.rows); },
+    e => { exportsActive--; bad(/unavailable/.test(e.message) ? 503 : 500, 'export failed'); });
+  const sendEvents = rows => {
   const more = rows.length > limit; if (more) rows.pop();
   const sid = v => crypto.createHmac('sha256', SECRET).update('export|' + v).digest('hex').slice(0, 16);
   const out = rows.map(x => ({ session_id: sid(x.vid), event: x.name, path: x.path, ts: new Date(x.ts).toISOString(), country: x.cc || null }));
@@ -677,6 +723,7 @@ function handleEventExport(q, r, u) {
   const cell = v => { v = String(v ?? ''); if (/^[=+\-@\t\r]/.test(v)) v = "'" + v; return '"' + v.replace(/"/g, '""') + '"'; };
   r.writeHead(200, { 'content-type': 'text/csv', 'content-disposition': 'attachment; filename=calcpulse-events-' + s + '.csv', ...h });
   r.end(EXPORT_COLUMNS.join(',') + '\n' + out.map(x => EXPORT_COLUMNS.map(c => cell(x[c])).join(',')).join('\n') + (out.length ? '\n' : ''));
+  };
 }
 function handleExport(q, r, u) {
   const s = u.searchParams.get('site') || '';
@@ -689,21 +736,27 @@ function handleExport(q, r, u) {
     if (/^[=+\-@\t\r]/.test(v)) v = "'" + v;
     return '"' + v.replace(/"/g, '""') + '"';
   };
+  if (exportsActive >= EXPORTS_MAX) { r.writeHead(503, { 'retry-after': '5', 'content-type': 'application/json' }); return r.end(JSON.stringify({ error: 'too many exports running, retry shortly' })); }
+  exportsActive++;
   r.writeHead(200, {
     'content-type': 'text/csv', 'cache-control': 'no-store',
     'content-disposition': 'attachment; filename=calcpulse-' + s.replace(/[^\w.-]/g, '') + '.csv',
   });
   r.write('time,path,event,source,device,details\n');
-  const stmt = db.prepare('select id, ts, path, name, ref, dev, props from ev where site=? and id>? order by id limit 5000');
-  let last = 0, sent = 0;
+  let last = 0, sent = 0, over = false;
+  const finish = () => { if (!over) { over = true; exportsActive--; } };
+  r.on('close', finish);
+  // Each 5,000-row page is read in the worker thread, so a large export does not hold the request thread.
   const pump = () => {
-    if (r.destroyed) return;
-    const rows = stmt.all(s, last);
-    if (!rows.length || sent >= cap) return r.end();
-    const take = rows.slice(0, cap - sent);
-    last = rows[rows.length - 1].id; sent += take.length;
-    const ok = r.write(take.map(x => [new Date(x.ts).toISOString(), x.path, x.name, x.ref, x.dev, x.props].map(cell).join(',')).join('\n') + '\n');
-    if (ok) setImmediate(pump); else r.once('drain', pump);
+    if (r.destroyed) return finish();
+    statsCall({ op: 'csvpage', args: [s, last] }).then(res => {
+      const rows = res.rows;
+      if (!rows.length || sent >= cap) { finish(); return r.end(); }
+      const take = rows.slice(0, cap - sent);
+      last = rows[rows.length - 1].id; sent += take.length;
+      const ok = r.write(take.map(x => [new Date(x.ts).toISOString(), x.path, x.name, x.ref, x.dev, x.props].map(cell).join(',')).join('\n') + '\n');
+      if (ok) setImmediate(pump); else r.once('drain', pump);
+    }, e => { console.error('export failed:', e.message); finish(); r.destroy(); });
   };
   pump();
 }
@@ -740,7 +793,7 @@ http.createServer((q, r) => {
   if (u.pathname == '/api/health') {
     let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return r.end(JSON.stringify({ ok: true, version: '0.21.1', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, loop_lag_ms: { p99: +(loopLag.percentile(99) / 1e6).toFixed(1), max: +(loopLag.max / 1e6).toFixed(1) }, counters: C }));
+    return r.end(JSON.stringify({ ok: true, version: '0.21.2', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, loop_lag_ms: { p99: +(loopLag.percentile(99) / 1e6).toFixed(1), max: +(loopLag.max / 1e6).toFixed(1) }, counters: C }));
   }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);
