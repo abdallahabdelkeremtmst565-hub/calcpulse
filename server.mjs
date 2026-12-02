@@ -375,9 +375,9 @@ const redactPath = p => {
   if (!PATH_ALLOW && !PATH_ALLOW_ALL) return '/(other)';
   if (PATH_ALLOW && !PATH_ALLOW.some(a => p === a || p.startsWith(a.endsWith('/') ? a : a + '/') || p.startsWith(a + '-'))) return '/(other)';
   if (PATH_ALLOW_ALL && PATH_DEPTH) p = '/' + p.split('/').filter(Boolean).slice(0, PATH_DEPTH).join('/');
-  if (!PATH_REDACT) return p;
-  const seg = p.split('/');
-  return seg.map((x, i) => i > 0 && PATH_MASK_AFTER.includes(seg[i - 1]) && x ? ':name' : idSeg(x) ? ':id' : x).join('/');
+  if (!PATH_REDACT && !PATH_MASK_AFTER.length) return p;
+  const seg = p.split('/'); // PATH_MASK_AFTER stays active with PATH_REDACT=0; only the id pattern check is switched off
+  return seg.map((x, i) => i > 0 && PATH_MASK_AFTER.includes(seg[i - 1]) && x ? ':name' : PATH_REDACT && idSeg(x) ? ':id' : x).join('/');
 };
 const sitePaths = new Map(); // 'site|day' -> Set of paths seen today (the cap expires every UTC day)
 const pathKey = (site, path) => {
@@ -796,7 +796,7 @@ http.createServer((q, r) => {
   if (u.pathname == '/api/health') {
     let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return r.end(JSON.stringify({ ok: true, version: '0.21.4', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, loop_lag_ms: { p99: +(loopLag.percentile(99) / 1e6).toFixed(1), max: +(loopLag.max / 1e6).toFixed(1) }, counters: C }));
+    return r.end(JSON.stringify({ ok: true, version: '0.21.5', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, loop_lag_ms: { p99: +(loopLag.percentile(99) / 1e6).toFixed(1), max: +(loopLag.max / 1e6).toFixed(1) }, counters: C }));
   }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);

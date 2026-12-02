@@ -590,6 +590,15 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  const raw=JSON.stringify(got);
  check('path redaction: no query value, name, email or id from the test inputs reaches the stats',['jane','ahmed','ORD-12345','98765','48213','a1b2c3d4e5','token','email'].filter(x=>raw.toLowerCase().includes(x.toLowerCase())),[]);
  pn.kill()}
+// ---- v0.21.5: PATH_MASK_AFTER stays active when PATH_REDACT=0 (only the id-pattern check is off)
+{const pr0=await boot(8129,{...SEC,PATH_REDACT:'0',PATH_MASK_AFTER:'/users,customers'});
+ const en0=u=>fetch('http://127.0.0.1:8129/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'nr',u,n:'pageview'})});
+ for(const u of ['/users/jane-doe/settings','/customers/Ahmed.Ali','/orders/ORD-12345/track','/50-30-20-budget-calculator'])await en0(u);
+ await sleep(300);
+ const got0=(await (await fetch('http://127.0.0.1:8129/api/stats?site=nr',{headers:H})).json()).pages.map(p=>p.path).sort();
+ pr0.kill();
+ check('PATH_REDACT=0 still applies PATH_MASK_AFTER (names masked) while id-looking segments are kept as sent',got0,['/50-30-20-budget-calculator','/customers/:name','/orders/ORD-12345/track','/users/:name/settings'].sort());
+}
 
 // ---- v0.17: suspicious-event signals in the stats payload
 {const ps=await boot(8153,{...SEC,TRUST_PROXY:'1',PROXY_SECRET:GPX,SUSPECT_EVENTS_PER_VISITOR:'5',MAX_EVENTS_PER_SITE_DAY:'12',IP_SHARE_PCT:'100',RATE_PER_MIN:'1000'});
@@ -745,15 +754,19 @@ for(const hdr of ['1','0']){
   for(let i=0;i<150000;i++){const v='v'+(i%30000);ins.run(now-(i%5000)*1000,'big','/p'+(i%40),i%7==0?'calc_start':i%11==0?'calc_result':'pageview','https://r'+(i%90)+'.example/','desktop',v,null,'vis'+(i%60000))}
   d.exec('commit');d.close()}
  const pw=await boot(8138,{...SEC,PATH_ALLOW:'*',RATE_PER_MIN:'100000',SITE_RATE_PER_MIN:'100000',MAX_ROWS:'5000000',MAX_EVENTS_PER_SITE_DAY:'100000000',STATS_QUEUE_MAX:'2'},dbw);
+ for(let attempt=0;;attempt++){ // the timing bars are load-sensitive (414 ms seen on a loaded box): the whole burst is retried once, then the result stands
  let worst=0,stop=false;
  const ping=(async()=>{while(!stop){const t0=Date.now();await fetch('http://127.0.0.1:8138/api/health',{headers:H});worst=Math.max(worst,Date.now()-t0);await sleep(5)}})();
  const t0=Date.now();
  const statsP=Array.from({length:5},()=>fetch('http://127.0.0.1:8138/api/stats?site=big',{headers:H}).then(r=>r.status));
  const evs=[];for(let i=0;i<40;i++){evs.push(fetch('http://127.0.0.1:8138/e',{method:'POST',headers:{'user-agent':'u'+i},body:JSON.stringify({s:'big',u:'/p1',n:'pageview',i:'loadvisitor'+i+'abcdef'})}).then(r=>r.status));await sleep(20)}
  const sc=await Promise.all(statsP),ec=await Promise.all(evs);stop=true;await ping;const dt=Date.now()-t0;
- const hz=await (await fetch('http://127.0.0.1:8138/api/health',{headers:H})).json();pw.kill();
+ const hz=await (await fetch('http://127.0.0.1:8138/api/health',{headers:H})).json();
  console.log('  (stats burst took '+dt+' ms, worst health latency '+worst+' ms, loop lag max '+hz.loop_lag_ms.max+' ms, stats statuses '+sc+', event statuses '+[...new Set(ec)])
- check('stats in a worker: events stored (204) while stats run, the bounded queue answers 503 beyond '+2+', health stays under 800 ms, loop lag under 800 ms',[ec.every(c=>c==204),sc.filter(c=>c==200).length>=2,sc.filter(c=>c==503).length>=1,sc.every(c=>c==200||c==503),worst<800,hz.loop_lag_ms.max<800],[true,true,true,true,true,true]); // bar is 800 ms: a loaded CI box has measured 414 ms on an idle-passing 400 ms bar
+ if(!(worst<600&&hz.loop_lag_ms.max<600)&&attempt==0){console.log('  (timing bar missed, retrying the burst once)');continue}
+ check('stats in a worker: events stored (204) while stats run, the bounded queue answers 503 beyond '+2+', health stays under 600 ms (one retry of the burst under load), loop lag under 600 ms',[ec.every(c=>c==204),sc.filter(c=>c==200).length>=2,sc.filter(c=>c==503).length>=1,sc.every(c=>c==200||c==503),worst<600,hz.loop_lag_ms.max<600],[true,true,true,true,true,true]);
+ break}
+ pw.kill();
 }
 // ---- v0.21.1/2: a worker that dies hard is replaced with backoff, waiters are rejected, slots do not leak, repeated failure gives up
 {const pk=await boot(8137,{...SEC,CP_TEST_HOOKS:'1',STATS_QUEUE_MAX:'2',STATS_CACHE_SECONDS:'0',STATS_WORKER_BACKOFF_MS:'1',STATS_WORKER_MAX_FAILURES:'50'});
@@ -830,12 +843,17 @@ for(const hdr of ['1','0']){
   const ins=d.prepare('insert into ev(ts,site,path,name,ref,dev,vid,props,vis) values(?,?,?,?,?,?,?,?,?)');const now=Date.now()-1000;
   // ids 1..27, all on one timestamp: v0..v3 four steps each (ids 1-16), v4 pageview,start,result,cta (17-20), v5 pv,start (21-22), v6 pv,start,result (23-25), v7 pv,start (26-27)
   const plan=[...[0,1,2,3,4].flatMap(i=>[[i,'pageview'],[i,'calc_start'],[i,'calc_result'],[i,'cta_click']]),[5,'pageview'],[5,'calc_start'],[6,'pageview'],[6,'calc_start'],[6,'calc_result'],[7,'pageview'],[7,'calc_start']];
-  d.exec('begin');for(const [i,n] of plan)ins.run(now,'mix','/m'+i,n,'x','desktop','mv'+i,null,'v'+i);d.exec('commit');d.close()}
- const pm2=await boot(8131,{...SEC,MAX_FUNNEL_ROWS:'10'},dbm);
+  d.exec('begin');for(const [i,n] of plan)ins.run(now,'mix','/m'+i,n,'x','desktop','mv'+i,null,'v'+i);
+  for(const n of ['pageview','calc_start','calc_result'])ins.run(now-5000,'mix','/m8',n,'x','desktop','mv8',null,'v8'); // ids 28-30: higher ids but an older ts, so they sort after every tied row
+  d.exec('commit');d.close()}
+ const pm2=await boot(8131,{...SEC,MAX_FUNNEL_ROWS:'10'},dbm),pm3=await boot(8130,{...SEC,MAX_FUNNEL_ROWS:'11'},dbm);
  const get2=async()=>(await fetch('http://127.0.0.1:8131/api/stats?site=mix',{headers:H})).json();const a=await get2(),b=await get2();pm2.kill();
+ const c=await (await fetch('http://127.0.0.1:8130/api/stats?site=mix',{headers:H})).json();pm3.kill();
  const ks=x=>(x.pages||[]).filter(p=>p.w>0).map(p=>p.path).sort().join(',');
  // the 10 newest by (ts,id) are ids 18..27: v4 loses its pageview (orphan steps are not a session), v5/v6/v7 keep every row
  check('tied timestamps across mixed steps: retained events are ids 18..27 (sessions /m5,/m6,/m7), transitions pv 3, start 3, result 1, cta 0, partial, same on every read',[ks(a),a.f.pv,a.f.start,a.f.res,a.f.cta,a.partial,JSON.stringify(a.f)==JSON.stringify(b.f)],['/m5,/m6,/m7',3,3,1,0,true,true]);
+ // exact boundary: budget 10 starts at id 18 (id 17, v4's pageview, is out); budget 11 starts at id 17 (v4 becomes a session). The ids 28-30 with an older ts never enter, so the cut is by (ts desc, id desc), not by id alone.
+ check('tied-timestamp boundary is exact: budget 11 adds exactly id 17 (/m4: pv 4, start 4, result 2, cta 1) and never the older-ts rows /m8',[ks(c),c.f.pv,c.f.start,c.f.res,c.f.cta,ks(a).includes('/m8')],['/m4,/m5,/m6,/m7',4,4,2,1,false]);
 }
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);
