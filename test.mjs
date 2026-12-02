@@ -487,7 +487,7 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  pe.kill()}
 {const dbl='/tmp/cp-test-lock-'+Date.now()+'.db';
  const pk=await boot(8165,{...SEC,WRITE_FAIL_PAUSE_S:'1'},dbl);
- const lk=new DatabaseSync(dbl);lk.exec('begin');lk.prepare('select count(*) from ev').get(); // an open reader blocks the commit of every write
+ const lk=new DatabaseSync(dbl);lk.exec('begin immediate'); // an open reader blocks the commit of every write
  const ev=i=>fetch('http://127.0.0.1:8165/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'lk',u:'/',n:'pageview',i:'v'+i})}).then(r=>r.status);
  const rs=await Promise.all(Array.from({length:30},(_,i)=>ev(i)));
  const hz=await (await fetch('http://127.0.0.1:8165/api/health',{headers:H})).json();
@@ -627,7 +627,7 @@ check('dashboard script compiles (dash.js, tracker.js)',(()=>{try{new vm.Script(
  pa.kill()}
 {const dbl='/tmp/cp-test-lock2-'+Date.now()+'.db';
  const pk=await boot(8148,{...SEC,EVENT_STATUS_HEADER:'1',WRITE_FAIL_PAUSE_S:'30',BUSY_TIMEOUT_MS:'0'},dbl);
- const lk=new DatabaseSync(dbl);lk.exec('begin');lk.prepare('select count(*) from ev').get();
+ const lk=new DatabaseSync(dbl);lk.exec('begin immediate');
  const sl=()=>fetch('http://127.0.0.1:8148/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'lk',u:'/',n:'pageview',i:'l'+Math.random().toString(16).slice(2,10)})}).then(r=>[r.status,r.headers.get('x-calcpulse-event')]);
  const a=await sl(),b=await sl();
  lk.exec('rollback');lk.close();
@@ -736,6 +736,24 @@ for(const hdr of ['1','0']){
  const dr1=await fetch('http://127.0.0.1:8139/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'dr',u:'/',n:'pageview'})});
  const bd=await dr1.json();pdr.kill();await sleep(150);
  check('stored is 204 and a dropped event is 202 with a JSON body'+(hdr=='0'?', even with the status header off':''),[sd1.status,dr1.status,bd,dr1.headers.get('x-calcpulse-event')],[204,202,{status:'dropped',reason:'visitor-cap'},hdr=='1'?'dropped; reason=visitor-cap':null]);
+}
+// ---- v0.21: dashboard queries run in a worker thread: events and health stay responsive during a slow stats call
+{const dbw='/tmp/cp-test-statsload-'+Date.now()+'.db';
+ {const d=new DatabaseSync(dbw);d.exec('create table ev(id integer primary key,ts integer,site text,path text,name text,ref text,dev text,vid text,props text,vis text)');
+  const ins=d.prepare('insert into ev(ts,site,path,name,ref,dev,vid,props,vis) values(?,?,?,?,?,?,?,?,?)');
+  d.exec('begin');const now=Date.now();
+  for(let i=0;i<150000;i++){const v='v'+(i%30000);ins.run(now-(i%5000)*1000,'big','/p'+(i%40),i%7==0?'calc_start':i%11==0?'calc_result':'pageview','https://r'+(i%90)+'.example/','desktop',v,null,'vis'+(i%60000))}
+  d.exec('commit');d.close()}
+ const pw=await boot(8138,{...SEC,PATH_ALLOW:'*',RATE_PER_MIN:'100000',SITE_RATE_PER_MIN:'100000',MAX_ROWS:'5000000',MAX_EVENTS_PER_SITE_DAY:'100000000',STATS_QUEUE_MAX:'2'},dbw);
+ let worst=0,stop=false;
+ const ping=(async()=>{while(!stop){const t0=Date.now();await fetch('http://127.0.0.1:8138/api/health',{headers:H});worst=Math.max(worst,Date.now()-t0);await sleep(5)}})();
+ const t0=Date.now();
+ const statsP=Array.from({length:5},()=>fetch('http://127.0.0.1:8138/api/stats?site=big',{headers:H}).then(r=>r.status));
+ const evs=[];for(let i=0;i<40;i++){evs.push(fetch('http://127.0.0.1:8138/e',{method:'POST',headers:{'user-agent':'u'+i},body:JSON.stringify({s:'big',u:'/p1',n:'pageview',i:'loadvisitor'+i+'abcdef'})}).then(r=>r.status));await sleep(20)}
+ const sc=await Promise.all(statsP),ec=await Promise.all(evs);stop=true;await ping;const dt=Date.now()-t0;
+ const hz=await (await fetch('http://127.0.0.1:8138/api/health',{headers:H})).json();pw.kill();
+ console.log('  (stats burst took '+dt+' ms, worst health latency '+worst+' ms, loop lag max '+hz.loop_lag_ms.max+' ms, stats statuses '+sc+', event statuses '+[...new Set(ec)])
+ check('stats in a worker: events stored (204) while stats run, the bounded queue answers 503 beyond '+2+', health stays under 400 ms, loop lag under 400 ms',[ec.every(c=>c==204),sc.filter(c=>c==200).length>=2,sc.filter(c=>c==503).length>=1,sc.every(c=>c==200||c==503),worst<400,hz.loop_lag_ms.max<400],[true,true,true,true,true,true]);
 }
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);
