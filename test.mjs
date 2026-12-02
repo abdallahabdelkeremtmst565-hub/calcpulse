@@ -755,5 +755,16 @@ for(const hdr of ['1','0']){
  console.log('  (stats burst took '+dt+' ms, worst health latency '+worst+' ms, loop lag max '+hz.loop_lag_ms.max+' ms, stats statuses '+sc+', event statuses '+[...new Set(ec)])
  check('stats in a worker: events stored (204) while stats run, the bounded queue answers 503 beyond '+2+', health stays under 400 ms, loop lag under 400 ms',[ec.every(c=>c==204),sc.filter(c=>c==200).length>=2,sc.filter(c=>c==503).length>=1,sc.every(c=>c==200||c==503),worst<400,hz.loop_lag_ms.max<400],[true,true,true,true,true,true]);
 }
+// ---- v0.21.1: a worker that dies hard is replaced, its waiters are rejected, busy slots do not leak
+{const pk=await boot(8137,{...SEC,CP_TEST_HOOKS:'1',STATS_QUEUE_MAX:'2',STATS_CACHE_SECONDS:'0'});
+ await fetch('http://127.0.0.1:8137/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'wk',u:'/',n:'pageview'})});await sleep(300);
+ const st=()=>fetch('http://127.0.0.1:8137/api/stats?site=wk',{headers:H}).then(r=>r.status);
+ const before=await st();
+ const crashes=[];for(let i=0;i<5;i++)crashes.push(await fetch('http://127.0.0.1:8137/api/stats?site=__crash_worker__',{headers:H}).then(r=>r.status)); // more crashes than queue slots: a leak would turn later calls into 503
+ const both=await Promise.all([fetch('http://127.0.0.1:8137/api/stats?site=__crash_worker__',{headers:H}).then(r=>r.status),st()]); // a waiter in flight when the worker dies is rejected, not left hanging
+ await sleep(300);
+ const after=await st(),hz=await (await fetch('http://127.0.0.1:8137/api/health',{headers:H})).json();pk.kill();
+ check('worker death: waiters rejected (500), worker recreated, no slot leak (stats answers 200 after 6 crashes, queue max 2)',[before,crashes.every(c=>c==500),both[0],after,hz.counters.statsWorkerRestarts>=6],[200,true,500,200,true]);
+}
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);

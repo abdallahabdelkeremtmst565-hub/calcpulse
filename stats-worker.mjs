@@ -5,6 +5,7 @@ import { computeStats } from './stats.mjs';
 let db;
 const open = () => { db = new DatabaseSync(workerData.dbPath, { readOnly: true }); db.exec('pragma busy_timeout = 10000'); };
 parentPort.on('message', m => {
+  if (process.env.CP_TEST_HOOKS === '1' && m.s === '__crash_worker__') process.exit(1); // test hook: simulates a hard worker death (only with CP_TEST_HOOKS=1)
   try {
     if (!db) open();
     const t0 = Date.now();

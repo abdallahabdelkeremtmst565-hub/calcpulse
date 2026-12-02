@@ -598,10 +598,24 @@ const statsCache = new Map(); // site -> { t, body }
 // The queue is bounded: STATS_QUEUE_MAX stats calls in flight or waiting, the rest get 503 with retry-after.
 const STATS_QUEUE_MAX = Math.max(1, Math.floor(numEnv('STATS_QUEUE_MAX', 4)));
 let statsWorkerBusy = 0, statsSeq = 0; const statsWait = new Map();
-const statsWorker = new Worker(new URL('./stats-worker.mjs', import.meta.url), { workerData: { dbPath: process.env.DB || 'calcpulse.db' } });
-statsWorker.unref();
-statsWorker.on('message', m => { const w = statsWait.get(m.id); if (!w) return; statsWait.delete(m.id); m.error ? w[1](new Error(m.error)) : w[0](m); });
-statsWorker.on('error', e => { console.error('stats worker error:', e.message); for (const [, w] of statsWait) w[1](e); statsWait.clear(); });
+let statsWorker;
+// Every waiter is rejected and the worker is recreated when it dies (error or exit), so busy slots never leak.
+const failWaiters = e => { for (const [, w] of statsWait) w[1](e); statsWait.clear(); };
+const startStatsWorker = () => {
+  const w = new Worker(new URL('./stats-worker.mjs', import.meta.url), { workerData: { dbPath: process.env.DB || 'calcpulse.db' } });
+  w.unref();
+  w.on('message', m => { const x = statsWait.get(m.id); if (!x) return; statsWait.delete(m.id); m.error ? x[1](new Error(m.error)) : x[0](m); });
+  w.on('error', e => { console.error('stats worker error:', e.message); failWaiters(e); });
+  w.on('exit', code => {
+    if (statsWorker !== w) return;
+    console.error('stats worker exited (code ' + code + '); starting a new one');
+    failWaiters(new Error('stats worker exited'));
+    C.statsWorkerRestarts = (C.statsWorkerRestarts || 0) + 1;
+    startStatsWorker();
+  });
+  statsWorker = w;
+};
+startStatsWorker();
 const statsCall = msg => new Promise((res, rej) => { const id = ++statsSeq; statsWait.set(id, [res, rej]); statsWorker.postMessage({ id, ...msg }); });
 function handleStats(q, r, u) {
   const s = u.searchParams.get('site') || '';
@@ -726,7 +740,7 @@ http.createServer((q, r) => {
   if (u.pathname == '/api/health') {
     let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return r.end(JSON.stringify({ ok: true, version: '0.21.0', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, loop_lag_ms: { p99: +(loopLag.percentile(99) / 1e6).toFixed(1), max: +(loopLag.max / 1e6).toFixed(1) }, counters: C }));
+    return r.end(JSON.stringify({ ok: true, version: '0.21.1', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, loop_lag_ms: { p99: +(loopLag.percentile(99) / 1e6).toFixed(1), max: +(loopLag.max / 1e6).toFixed(1) }, counters: C }));
   }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);
