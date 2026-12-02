@@ -476,7 +476,7 @@ const INS = db.prepare('insert into ev(ts, site, path, name, ref, dev, vid, prop
 let queue = [], flushing = false;
 // EVENT_STATUS_HEADER=1 adds X-CalcPulse-Event to every event response: `stored`, `failed`
 // (database write failed, 500) or `dropped; reason=...`, so a sender can tell a stored event
-// from one the server refused (both are 204). Off by default.
+// from one the server refused (stored is 204, dropped is 202).
 const STATUS_HDR = process.env.EVENT_STATUS_HEADER !== '0'; // on by default; EVENT_STATUS_HEADER=0 turns it off
 const sh = v => STATUS_HDR ? { 'x-calcpulse-event': v, 'access-control-expose-headers': 'x-calcpulse-event' } : {};
 const done = (r, ok) => {
@@ -510,6 +510,12 @@ const flush = () => {
     }
   }
 };
+// A dropped event answers 202 Accepted (received, not stored) with a small JSON body, so it can never be mistaken for a
+// stored one (204). The X-CalcPulse-Event header repeats the reason when it is on (default).
+const dropped = (r, why) => {
+  r.writeHead(202, { 'access-control-allow-origin': '*', 'content-type': 'application/json', ...sh('dropped; reason=' + why) });
+  r.end(JSON.stringify({ status: 'dropped', reason: why }));
+};
 const enqueue = (row, r) => { pending.set(row[1], (pending.get(row[1]) || 0) + 1); queue.push([row, r]); if (!flushing) { flushing = true; setImmediate(flush); } };
 function handleEvent(q, r) {
   const ip = clientIp(q);
@@ -534,7 +540,7 @@ function handleEvent(q, r) {
     let row = null, limitedSite = false, why = 'invalid';
     try {
       if (/bot|crawl|spider|slurp|curl|wget|python-requests|headless|lighthouse|preview/i.test(q.headers['user-agent'] || '') && !process.env.ALLOW_BOTS) {
-        C.bots++; r.writeHead(204, sh('dropped; reason=bot')); return r.end();
+        C.bots++; return dropped(r, 'bot');
       }
       const j = JSON.parse(body);
       if (!NAMES.has(j.n)) throw 0;
@@ -570,7 +576,7 @@ function handleEvent(q, r) {
       row = [Date.now(), site, path, j.n, refKey(site, ref || '(direct)'), Number(j.w) < 640 ? 'mobile' : 'desktop', vid, props, vis, countryOf(q)];
     } catch (e) {}
     if (limitedSite) { r.writeHead(429, { 'retry-after': '60', ...sh('dropped; reason=site-rate') }); return r.end(); }
-    // Invalid or filtered events get 204 (nothing to retry). A failed database
+    // Invalid or filtered events get 202 with status dropped (nothing to retry). A failed database
     // write gets 500 so the failure is visible and logged.
     if (row) {
       // Queued and written in one transaction per turn of the event loop: under load many
@@ -578,8 +584,7 @@ function handleEvent(q, r) {
       return enqueue(row, r);
     }
     if (why == 'invalid') C.invalid++;
-    r.writeHead(204, { 'access-control-allow-origin': '*', ...sh('dropped; reason=' + why) });
-    r.end();
+    return dropped(r, why);
   });
 }
 

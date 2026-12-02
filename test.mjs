@@ -93,7 +93,7 @@ const ddb='/tmp/cp-test-del-'+Date.now()+'.db';const p5=await boot(8194,{...SEC}
 const send5=(b)=>fetch('http://127.0.0.1:8194/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'d',u:'/a',...b})});
 check('valid event is accepted',(await send5({n:'pageview'})).status,204);
 await sleep(150);check('valid event is stored',(await (await fetch('http://127.0.0.1:8194/export.csv?site=d',{headers:H})).text()).includes('/a'),true);
-check('unknown event name is dropped quietly',(await send5({n:'nope'})).status,204);
+check('unknown event name is dropped (202, not 204)',(await send5({n:'nope'})).status,202);
 {const d=new DatabaseSync(ddb);d.exec('drop table ev');d.close()}
 check('failed database write returns 500, not 204',(await send5({n:'pageview'})).status,500);
 p5.kill();
@@ -491,8 +491,8 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  const ev=i=>fetch('http://127.0.0.1:8165/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'lk',u:'/',n:'pageview',i:'v'+i})}).then(r=>r.status);
  const rs=await Promise.all(Array.from({length:30},(_,i)=>ev(i)));
  const hz=await (await fetch('http://127.0.0.1:8165/api/health',{headers:H})).json();
- check('locked database: the failing write answers 500, later events are dropped fast (204), intake is paused',[rs.includes(500),rs.every(c=>c==500||c==204),hz.intake_paused],[true,true,true]);
- check('while paused, new events are dropped',await ev(99),204);
+ check('locked database: the failing write answers 500, later events are dropped fast (202), intake is paused',[rs.includes(500),rs.every(c=>c==500||c==202),hz.intake_paused],[true,true,true]);
+ check('while paused, new events are dropped',await ev(99),202);
  lk.exec('rollback');lk.close();await sleep(1300);
  await ev(100);await sleep(200);
  const hz2=await (await fetch('http://127.0.0.1:8165/api/health',{headers:H})).json();
@@ -504,7 +504,7 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  const rr=await Promise.all(Array.from({length:200},(_,i)=>fetch('http://127.0.0.1:8164/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'cap',u:'/',n:'pageview',i:'v'+i})}).then(r=>r.status)));
  await sleep(300);
  const sr=await (await fetch('http://127.0.0.1:8164/api/stats?site=cap',{headers:H})).json();
- check('daily cap holds exactly under 200 concurrent requests at the limit (25 stored, none over)',[sr.tot.pv,rr.every(c=>c==204)],[25,true]);
+ check('daily cap holds exactly under 200 concurrent requests at the limit (25 stored, none over)',[sr.tot.pv,rr.every(c=>c==204||c==202)],[25,true]);
  pr.kill()}
 
 {const pa=await boot(8163,{...SEC,ALLOW_BOTS:'1',PATH_DEPTH:'0'});
@@ -611,8 +611,8 @@ check('dashboard script compiles (dash.js, tracker.js)',(()=>{try{new vm.Script(
 {const pd=await boot(8151,{...SEC,EVENT_STATUS_HEADER:'1',MAX_EVENTS_PER_SITE_DAY:'3',IP_SHARE_PCT:'100',SITES:'ds',RATE_PER_MIN:'1000'});
  const st=async(b,ua='t')=>{const r=await fetch('http://127.0.0.1:8151/e',{method:'POST',headers:{'user-agent':ua},body:JSON.stringify(b)});return [r.status,r.headers.get('x-calcpulse-event')]};
  const ok=[];for(let i=0;i<5;i++)ok.push(await st({s:'ds',u:'/',n:'pageview',i:'d'+i}));
- check('cap: 3 stored, then dropped with the reason (still 204)',ok,[[204,'stored'],[204,'stored'],[204,'stored'],[204,'dropped; reason=daily-cap'],[204,'dropped; reason=daily-cap']]);
- check('other refusals carry their reason: invalid event, unknown site, bot',[await st({s:'ds',u:'/',n:'nope'}),await st({s:'other',u:'/',n:'pageview'}),await st({s:'ds',u:'/',n:'pageview'},'Googlebot')],[[204,'dropped; reason=invalid'],[204,'dropped; reason=unknown-site'],[204,'dropped; reason=bot']]);
+ check('cap: 3 stored, then dropped with the reason (202, not 204)',ok,[[204,'stored'],[204,'stored'],[204,'stored'],[202,'dropped; reason=daily-cap'],[202,'dropped; reason=daily-cap']]);
+ check('other refusals carry their reason: invalid event, unknown site, bot',[await st({s:'ds',u:'/',n:'nope'}),await st({s:'other',u:'/',n:'pageview'}),await st({s:'ds',u:'/',n:'pageview'},'Googlebot')],[[202,'dropped; reason=invalid'],[202,'dropped; reason=unknown-site'],[202,'dropped; reason=bot']]);
  const hz=await (await fetch('http://127.0.0.1:8151/api/health',{headers:H})).json();
  check('health counters tell the same story',[hz.counters.dropped,hz.counters.invalid,hz.counters.rejectedSites,hz.counters.bots],[2,1,1,1]);
  pd.kill()}
@@ -631,7 +631,7 @@ check('dashboard script compiles (dash.js, tracker.js)',(()=>{try{new vm.Script(
  const sl=()=>fetch('http://127.0.0.1:8148/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'lk',u:'/',n:'pageview',i:'l'+Math.random().toString(16).slice(2,10)})}).then(r=>[r.status,r.headers.get('x-calcpulse-event')]);
  const a=await sl(),b=await sl();
  lk.exec('rollback');lk.close();
- check('lock/disk failure: the failing write says failed (500), later events say intake-paused',[a,b],[[500,'failed'],[204,'dropped; reason=intake-paused']]);
+ check('lock/disk failure: the failing write says failed (500), later events say intake-paused',[a,b],[[500,'failed'],[202,'dropped; reason=intake-paused']]);
  pk.kill()}
 
 {const pq=await boot(8147,{...SEC,SUSPECT_EVENTS_PER_VISITOR:"abc'; drop table ev; --"});
@@ -709,7 +709,7 @@ for(const sd of ['1','0']){
  await sleep(500);other.exec('rollback');other.close();
  const codes=await Promise.all(sent);stop=true;await ping;
  const hl=await (await fetch('http://127.0.0.1:8141/api/health',{headers:H})).json();pl.kill();
- check('lock held by another process for ~2 s under load: health answers within 400 ms at worst (bounded stall), loop lag max reported under 400 ms, every event gets an answer',[worst<400,hl.loop_lag_ms.max<400,codes.every(c=>c==204||c==500||c==429)],[true,true,true]);
+ check('lock held by another process for ~2 s under load: health answers within 400 ms at worst (bounded stall), loop lag max reported under 400 ms, every event gets an answer',[worst<400,hl.loop_lag_ms.max<400,codes.every(c=>c==204||c==202||c==500||c==429)],[true,true,true]);
  console.log('  (worst health latency '+worst+' ms, loop lag max '+hl.loop_lag_ms.max+' ms)');
 }
 // ---- tracker: readyState 'interactive' (defer scripts) in the three cases cyber simulated
@@ -728,6 +728,14 @@ for(const sd of ['1','0']){
  // 3. Umami script tag present but Umami never arrives: no stub at DOMContentLoaded, stub at load
  {const x=mkctx(true);x.L.DOMContentLoaded&&x.L.DOMContentLoaded();const atDcl=x.c.umami;x.W.load&&x.W.load();x.c.umami&&x.c.umami.track('calc_result');
   check('Umami never arrives: still no stub at DOMContentLoaded, stub at load forwards umami.track to CalcPulse',[atDcl===undefined,x.sent.includes('calc_result')],[true,true])}
+}
+// ---- v0.20.1: dropped events are 202 with a JSON body, stored are 204, with or without the header
+for(const hdr of ['1','0']){
+ const pdr=await boot(8139,{...SEC,EVENT_STATUS_HEADER:hdr,MAX_EVENTS_PER_VISITOR_DAY:'1'});
+ const sd1=await fetch('http://127.0.0.1:8139/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'dr',u:'/',n:'pageview'})});
+ const dr1=await fetch('http://127.0.0.1:8139/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'dr',u:'/',n:'pageview'})});
+ const bd=await dr1.json();pdr.kill();await sleep(150);
+ check('stored is 204 and a dropped event is 202 with a JSON body'+(hdr=='0'?', even with the status header off':''),[sd1.status,dr1.status,bd,dr1.headers.get('x-calcpulse-event')],[204,202,{status:'dropped',reason:'visitor-cap'},hdr=='1'?'dropped; reason=visitor-cap':null]);
 }
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);
