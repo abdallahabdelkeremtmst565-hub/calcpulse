@@ -712,5 +712,22 @@ for(const sd of ['1','0']){
  check('lock held by another process for ~2 s under load: health answers within 400 ms at worst (bounded stall), loop lag max reported under 400 ms, every event gets an answer',[worst<400,hl.loop_lag_ms.max<400,codes.every(c=>c==204||c==500||c==429)],[true,true,true]);
  console.log('  (worst health latency '+worst+' ms, loop lag max '+hl.loop_lag_ms.max+' ms)');
 }
+// ---- tracker: readyState 'interactive' (defer scripts) in the three cases cyber simulated
+{const mkctx=(tag)=>{const sent=[],L={},W={},calls=[];
+  const c={navigator:{sendBeacon:(u,b)=>sent.push(JSON.parse(b).n)},location:{pathname:'/x',hostname:'h'},innerWidth:1000,
+   document:{readyState:'interactive',referrer:'',visibilityState:'visible',currentScript:{getAttribute:k=>k=='data-host'?'http://h':'s',src:'http://h/t.js'},
+    addEventListener:(e,f)=>L[e]=f,querySelector:s=>tag&&/data-website-id/.test(s)?{}:null},
+   addEventListener:(e,f)=>W[e]=f,setTimeout:()=>1,clearTimeout:()=>{},window:{}};
+  c.window=c;vm.createContext(c);vm.runInContext(fs.readFileSync('tracker.js','utf8'),c);return {c,sent,L,W,calls}};
+ // 1. defer, no Umami anywhere: no stub while deferred scripts run; stub after DOMContentLoaded
+ {const x=mkctx(false);const before=x.c.umami;x.L.DOMContentLoaded&&x.L.DOMContentLoaded();x.c.umami&&x.c.umami.track('calc_result');
+  check('defer without Umami: no stub before DOMContentLoaded, stub after it forwards umami.track to CalcPulse',[before===undefined,typeof (x.c.umami||{}).track,x.sent.includes('calc_result')],[true,'function',true])}
+ // 2. defer with Umami installing itself after CalcPulse: Umami keeps its own object and both receive track
+ {const x=mkctx(true);const real=[];x.c.umami={track:(n)=>real.push(n)};x.L.DOMContentLoaded&&x.L.DOMContentLoaded();x.W.load&&x.W.load();x.c.umami.track('calc_result');
+  check('defer with Umami: Umami installed after CalcPulse is wrapped, both receive umami.track once',[real,x.sent.filter(n=>n=='calc_result').length],[['calc_result'],1])}
+ // 3. Umami script tag present but Umami never arrives: no stub at DOMContentLoaded, stub at load
+ {const x=mkctx(true);x.L.DOMContentLoaded&&x.L.DOMContentLoaded();const atDcl=x.c.umami;x.W.load&&x.W.load();x.c.umami&&x.c.umami.track('calc_result');
+  check('Umami never arrives: still no stub at DOMContentLoaded, stub at load forwards umami.track to CalcPulse',[atDcl===undefined,x.sent.includes('calc_result')],[true,true])}
+}
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);
