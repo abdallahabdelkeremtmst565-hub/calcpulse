@@ -612,11 +612,13 @@ function handleStats(q, r, u) {
   const dayRows = w => g("select strftime('%Y-%m-%d', ts/1000, 'unixepoch') d, count(*) n from ev where site=? and name='pageview'" + (w ? " and " + LIVE : "") + " group by d order by d");
   for (const e of dayRows(true)) DAY[e.d] = { d: e.d, pv: e.n, calcs: 0 };
   const allDays = dayRows(false).map(e => ({ d: e.d, pv: e.n }));
-  const pv = g("select path, count(*) n, count(distinct case when " + LIVE + " then vid end) v from ev where site=? and name='pageview' group by path order by n desc limit 200");
-  const cnt = n => Object.fromEntries(g("select path, count(*) n from ev where site=? and name='" + n + "' group by path").map(e => [e.path, e.n]));
+  // Visitors over SUSPECT_EVENTS_PER_VISITOR events in the window are suspicious.
   const heavy = Math.floor(numEnv('SUSPECT_EVENTS_PER_VISITOR', 100)); // inlined into SQL below, so it must be a plain integer
-  const ck = cnt('cta_click');
   const HEAVYVIDS = "vid in (select vid from ev where site=? and " + LIVE + " group by vid having count(*) > " + heavy + ")";
+  // v = visitors in the window; vf = the same without suspicious visitors (the denominator of the filtered rate).
+  const pv = g("select path, count(*) n, count(distinct case when " + LIVE + " then vid end) v, count(distinct case when " + LIVE + " and not " + HEAVYVIDS + " then vid end) vf from ev where site=? and name='pageview' group by path order by n desc limit 200", s);
+  const cnt = n => Object.fromEntries(g("select path, count(*) n from ev where site=? and name='" + n + "' group by path").map(e => [e.path, e.n]));
+  const ck = cnt('cta_click');
   // Offer clicks inside the identifier window: the click base of the per-1,000-
   // visitors figure, so its window matches the visitor count it is divided by.
   // Same window, suspicious visitors (over SUSPECT_EVENTS_PER_VISITOR events) removed.
@@ -678,7 +680,7 @@ function handleStats(q, r, u) {
     // The first pair counts every click, the second leaves out suspicious visitors. Estimates, not income.
     clicksW: ckw[p.path] || 0, clicksF: ckf[p.path] || 0,
     rev: +((ckw[p.path] || 0) * CPC).toFixed(2), revF: +((ckf[p.path] || 0) * CPC).toFixed(2),
-    rpk: p.v ? +((ckw[p.path] || 0) * CPC / p.v * 1000).toFixed(2) : 0, rpkF: p.v ? +((ckf[p.path] || 0) * CPC / p.v * 1000).toFixed(2) : 0,
+    rpk: p.v ? +((ckw[p.path] || 0) * CPC / p.v * 1000).toFixed(2) : 0, vF: p.vf, rpkF: p.vf ? +((ckf[p.path] || 0) * CPC / p.vf * 1000).toFixed(2) : 0, // filtered clicks / visitors without the suspicious ones
   }));
   const fields = g("select path, json_extract(props,'$.field') f, count(*) n from ev where site=? and name='field_exit' group by path, f order by n desc limit 6");
   // Source figures without per-referrer queries: one grouped pass each (the old
@@ -842,7 +844,7 @@ http.createServer((q, r) => {
   if (u.pathname == '/api/health') {
     let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return r.end(JSON.stringify({ ok: true, version: '0.19.1', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, loop_lag_ms: { p99: +(loopLag.percentile(99) / 1e6).toFixed(1), max: +(loopLag.max / 1e6).toFixed(1) }, counters: C }));
+    return r.end(JSON.stringify({ ok: true, version: '0.20.0', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, loop_lag_ms: { p99: +(loopLag.percentile(99) / 1e6).toFixed(1), max: +(loopLag.max / 1e6).toFixed(1) }, counters: C }));
   }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);

@@ -74,6 +74,34 @@ cat > "$D/pageD.html" <<HTML
 $INPUT
 $SCRIPT
 HTML
+cat > "$D/pageG.html" <<HTML
+<!doctype html><meta charset=utf-8><title>G: both deferred, CalcPulse first, real Umami</title>
+<script defer src="/t.js" data-site="bridge-g" data-host="http://127.0.0.1:8090"></script>
+<script defer src="/umami-real.js" data-website-id="bridge-g" data-host-url="http://127.0.0.1:8092"></script>
+$INPUT
+$SCRIPT
+HTML
+cat > "$D/pageH.html" <<HTML
+<!doctype html><meta charset=utf-8><title>H: both deferred, real Umami first</title>
+<script defer src="/umami-real.js" data-website-id="bridge-h" data-host-url="http://127.0.0.1:8092"></script>
+<script defer src="/t.js" data-site="bridge-h" data-host="http://127.0.0.1:8090"></script>
+$INPUT
+$SCRIPT
+HTML
+cat > "$D/pageI.html" <<HTML
+<!doctype html><meta charset=utf-8><title>I: CalcPulse deferred, real Umami async</title>
+<script defer src="/t.js" data-site="bridge-i" data-host="http://127.0.0.1:8090"></script>
+<script async src="/umami-real.js" data-website-id="bridge-i" data-host-url="http://127.0.0.1:8092"></script>
+$INPUT
+$SCRIPT
+HTML
+cat > "$D/pageJ.html" <<HTML
+<!doctype html><meta charset=utf-8><title>J: real Umami async, CalcPulse deferred</title>
+<script async src="/umami-real.js" data-website-id="bridge-j" data-host-url="http://127.0.0.1:8092"></script>
+<script defer src="/t.js" data-site="bridge-j" data-host="http://127.0.0.1:8090"></script>
+$INPUT
+$SCRIPT
+HTML
 (cd "$D" && python3 -m http.server 8085 --bind 127.0.0.1 >/dev/null 2>&1) & STATIC=$!
 DB="$D/db" PORT=8090 PATH_ALLOW='*' ALLOW_BOTS=1 TOKEN=$(openssl rand -hex 24) SECRET=$(openssl rand -hex 24) node --no-warnings server.mjs >/dev/null 2>&1 & SRV=$!
 ULOG="$D/umami.log" node --no-warnings --input-type=module -e "
@@ -82,7 +110,7 @@ http.createServer((q,r)=>{let b='';q.on('data',c=>b+=c);q.on('end',()=>{
   if(q.url=='/api/send'){try{const p=JSON.parse(b).payload;fs.appendFileSync(process.env.ULOG,p.website+' '+p.name+'\n')}catch{}}
   r.writeHead(204,{'access-control-allow-origin':'*','access-control-allow-headers':'*','access-control-allow-methods':'POST,OPTIONS'});r.end();});}).listen(8092,'127.0.0.1');" & COLL=$!
 sleep 2
-for P in A B C D E F; do
+for P in A B C D E F G H I J; do
   google-chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --user-data-dir="$D/prof$P" --virtual-time-budget=8000 --dump-dom "http://127.0.0.1:8085/page$P.html" >/dev/null 2>&1 || true
 done
 sleep 1
@@ -90,7 +118,7 @@ DB="$D/db" ULOG="$D/umami.log" node --no-warnings --input-type=module -e "
 import {DatabaseSync} from 'node:sqlite';import fs from 'node:fs';
 const db=new DatabaseSync(process.env.DB);
 let bad=0;
-for (const site of ['bridge-a','bridge-b','bridge-c','bridge-d','bridge-e','bridge-f']) {
+for (const site of ['bridge-a','bridge-b','bridge-c','bridge-d','bridge-e','bridge-f','bridge-g','bridge-h','bridge-i','bridge-j']) {
   const names=db.prepare('select name,count(*) n from ev where site=? group by name').all(site);
   const have=Object.fromEntries(names.map(x=>[x.name,x.n]));
   const missing=['pageview','calc_start','calc_result'].filter(n=>have[n]!==1);
@@ -100,10 +128,10 @@ for (const site of ['bridge-a','bridge-b','bridge-c','bridge-d','bridge-e','brid
 const WANT_E=1; // real release, CalcPulse first: both receive umami.track
 const um=fs.existsSync(process.env.ULOG)?fs.readFileSync(process.env.ULOG,'utf8').trim().split('\n').filter(Boolean):[];
 console.log('umami collector got:',JSON.stringify(um));
-for (const [site,want] of [['bridge-a',1],['bridge-b',1],['bridge-c',1],['bridge-d',1],['bridge-e',WANT_E],['bridge-f',1]]) {
+for (const [site,want] of [['bridge-a',1],['bridge-b',1],['bridge-c',1],['bridge-d',1],['bridge-e',WANT_E],['bridge-f',1],['bridge-g',1],['bridge-h',1],['bridge-i',1],['bridge-j',1]]) {
   const n=um.filter(l=>l==site+' calculator-result').length;
   console.log(site,'-> umami',n==want?'ok ('+n+' delivery, as documented)':'WRONG: '+n+' deliveries, want '+want);
   if (n!=want) bad=1;
 }
 process.exit(bad);"
-echo 'bridge browser test: exact delivery counts hold on all six pages'
+echo 'bridge browser test: exact delivery counts hold on all ten pages'

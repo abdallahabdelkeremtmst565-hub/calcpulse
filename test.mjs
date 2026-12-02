@@ -113,7 +113,7 @@ check('events older than RETENTION_DAYS are deleted',[old.includes('/a'),old.inc
 // ---- tracker: a tab switch is not an exit
 const sent=[];let hidden=null;const timers=[];const L={};
 const ctx={navigator:{sendBeacon:(u,b)=>sent.push(JSON.parse(b).n)},location:{pathname:'/x',hostname:'h'},innerWidth:1000,
- document:{referrer:'',visibilityState:'visible',currentScript:{getAttribute:k=>k=='data-host'?'http://h':'s',src:'http://h/t.js'},addEventListener:(e,f)=>L[e]=f},
+ document:{readyState:'complete',referrer:'',visibilityState:'visible',currentScript:{getAttribute:k=>k=='data-host'?'http://h':'s',src:'http://h/t.js'},addEventListener:(e,f)=>L[e]=f},
  addEventListener:(e,f)=>L['w'+e]=f,setTimeout:(f,ms)=>{timers.push([f,ms]);return timers.length},clearTimeout:i=>{if(i)timers[i-1]=null},window:{}};
 ctx.window=ctx;vm.createContext(ctx);vm.runInContext(fs.readFileSync('tracker.js','utf8'),ctx);
 const el={tagName:'INPUT',name:'rate',getAttribute:()=>null,closest:()=>true};
@@ -128,7 +128,7 @@ L.wpagehide();check('no second field_exit after pagehide',sent.filter(n=>n=='fie
 // ---- tracker: a result sent by any path counts as completion, so leaving afterwards is not an exit
 for(const way of ['calcpulse','umami-old-name','umami-new-name']){
  const sent2=[];const L2={};const ctx2={navigator:{sendBeacon:(u,b)=>sent2.push(JSON.parse(b))},location:{pathname:'/x',hostname:'h'},innerWidth:1000,
-  document:{referrer:'',visibilityState:'visible',currentScript:{getAttribute:k=>k=='data-host'?'http://h':'s',src:'http://h/t.js'},addEventListener:(e,f)=>L2[e]=f},
+  document:{readyState:'complete',referrer:'',visibilityState:'visible',currentScript:{getAttribute:k=>k=='data-host'?'http://h':'s',src:'http://h/t.js'},addEventListener:(e,f)=>L2[e]=f},
   addEventListener:(e,f)=>L2['w'+e]=f,setTimeout:()=>1,clearTimeout:()=>{},window:{}};
  ctx2.window=ctx2;vm.createContext(ctx2);vm.runInContext(fs.readFileSync('tracker.js','utf8'),ctx2);
  L2.input({target:el});
@@ -212,7 +212,7 @@ for(const [v,want] of [['abc',7],['-3',7],['0',0],['500',30]]){
 
 // ---- umami bridge: both script-loading orders reach CalcPulse and Umami
 const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBeacon:(u,b)=>sent.push(JSON.parse(b))},location:{pathname:'/x',hostname:'h'},innerWidth:1000,
-  document:{referrer:'',visibilityState:'visible',currentScript:{getAttribute:k=>k=='data-host'?'http://h':'s',src:'http://h/t.js'},addEventListener:(e,f)=>L[e]=f},
+  document:{readyState:'complete',referrer:'',visibilityState:'visible',currentScript:{getAttribute:k=>k=='data-host'?'http://h':'s',src:'http://h/t.js'},addEventListener:(e,f)=>L[e]=f},
   addEventListener:(e,f)=>L['w'+e]=f,setTimeout:(f,ms)=>{timers.push([f,ms]);return timers.length},clearTimeout(){},window:{},...extra};
  ctx.window=ctx;vm.createContext(ctx);vm.runInContext(fs.readFileSync('tracker.js','utf8'),ctx);return {ctx,L,timers}};
 // Order A: CalcPulse first, then a script assigns window.umami later (late or not).
@@ -260,7 +260,7 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  const gold=await (await fetch(G+'/api/stats?site=gold',{headers:H})).json();pgold.kill();
  gold.series=gold.series.map(({d,...rest})=>rest); // dates depend on the day the test runs
  const expected={intake:'unverified-browser-events',tot:{pv:7,visitors:7,uniq:7},signals:{resultsWithoutStart:0,heavyVisitors:0,heavyThreshold:100,clicksWindow:1,clicksFromHeavy:0,refused:{visitorCap:0,dailyCap:0,perAddressShare:0,rateLimited:0,siteRateLimited:0,unknownSites:0,rejectedOrigins:0,writeFailures:0}},series:[{pv:7,calcs:3}],
-  pages:[{path:'/calc',n:6,v:6,w:6,start:4,calcs:3,clicks:1,use:50,calc:true,clicksW:1,clicksF:1,rev:0.5,revF:0.5,rpk:83.33,rpkF:83.33},{path:'/other',n:1,v:1,w:1,start:0,calcs:0,clicks:0,use:0,calc:false,clicksW:0,clicksF:0,rev:0,revF:0,rpk:0,rpkF:0}],
+  pages:[{path:'/calc',n:6,v:6,w:6,start:4,calcs:3,clicks:1,use:50,calc:true,clicksW:1,clicksF:1,rev:0.5,revF:0.5,rpk:83.33,vF:6,rpkF:83.33},{path:'/other',n:1,v:1,w:1,start:0,calcs:0,clicks:0,use:0,calc:false,clicksW:0,clicksF:0,rev:0,revF:0,rpk:0,vF:1,rpkF:0}],
   src:[{ref:'(direct)',n:1,calcs:0,use:0,clicks:1},{ref:'bing.com',n:3,calcs:0,use:0,clicks:0},{ref:'google.com',n:3,calcs:3,use:100,clicks:0}],
   dev:[{dev:'desktop',n:4,w:4,c:2},{dev:'mobile',n:3,w:3,c:1}],
   buckets:[{path:'/calc',props:'{"balance":"5000+"}',n:3}],
@@ -663,13 +663,16 @@ for(const sd of ['1','0']){
  const bad=await P({s:'dd',u:'/x',n:'pageview'},{origin:'https://evil.example'});
  const big=await P('{"s":"dd","pad":"'+'a'.repeat(20000)+'"}');
  const ok=await P({s:'dd',u:'/users/jane-doe/loans',n:'pageview',i:'visitor1abcdefgh'});
+ await P({s:'dd',u:'/users',n:'pageview',i:'heavyvisitor1abcd'});
  for(let i=0;i<4;i++)await P({s:'dd',u:'/users',n:'cta_click',i:'heavyvisitor1abcd'});
+ await P({s:'dd',u:'/users',n:'pageview',i:'normalvisitor1abc'},{'user-agent':'other'});
  await P({s:'dd',u:'/users',n:'cta_click',i:'normalvisitor1abc'},{'user-agent':'other'});
  await sleep(300);
  const sd=await (await fetch('http://127.0.0.1:8144/api/stats?site=dd',{headers:H})).json();pd.kill();
  check('status header is on by default, including early 403 and 413 drops',[bad.status,bad.headers.get('x-calcpulse-event'),big.status,big.headers.get('x-calcpulse-event'),ok.headers.get('x-calcpulse-event')],[403,'dropped; reason=origin',413,'dropped; reason=too-large','stored']);
  check('PATH_ALLOW=* with PATH_DEPTH=1 keeps only the first segment',sd.pages.map(p=>p.path).filter(x=>x.startsWith('/users')),['/users']);
  check('clicks from suspicious visitors are reported separately',[sd.signals.clicksWindow,sd.signals.clicksFromHeavy],[5,4]);
+ check('filtered rate denominator: filtered clicks / visitors without the suspicious one (1 of 2 visitors), gross uses all visitors',[sd.pages[0].v,sd.pages[0].vF,sd.pages[0].rpk,sd.pages[0].rpkF],[2,1,2500,1000]);
  // Run the real dash.js against that payload with a stub page and read what it would display.
  {const els={};const mk=()=>new Proxy({innerHTML:'',textContent:'',style:{},insertAdjacentHTML(_,h){this.innerHTML+=h},querySelector:()=>mk()},{get:(o,k)=>k in o?o[k]:(typeof k=='string'?()=>mk():undefined),set:(o,k,v)=>(o[k]=v,true)});
   const G={site:mk(),document:{getElementById:id=>els[id]??=mk(),querySelector:()=>mk(),createElement:()=>mk(),body:mk(),addEventListener(){},createTreeWalker:()=>({nextNode:()=>null})},sessionStorage:{getItem:()=>'x',setItem(){}},location:{search:'?site=dd'},fetch:async()=>({status:200,json:async()=>sd}),NodeFilter:{SHOW_TEXT:4},setTimeout:()=>0};
@@ -677,7 +680,7 @@ for(const sd of ['1','0']){
   await sleep(50);
   const strip=h=>h.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ');
   const kp=strip(els.k.innerHTML),tb=strip(els.p.innerHTML);
-  check('dashboard shows gross and filtered earnings over the same window (cards and table)',[/Offer earnings \(estimate\)/.test(kp),/≈ \$5\.00 Offer earnings \(estimate\) all clicks, last 7 day/.test(kp),/≈ \$1\.00 Same, minus suspicious visitors last 7 day/.test(kp),/Clicks \(window\)/.test(tb),/\/users 1 0 0 n\/a 5 \$5 est\. \$1 est\./.test(tb)||tb],[true,true,true,true,true]);
+  check('dashboard shows gross and filtered earnings over the same window (cards and table)',[/Offer earnings \(estimate\)/.test(kp),/≈ \$5\.00 Offer earnings \(estimate\) all clicks, last 7 day/.test(kp),/≈ \$1\.00 Same, minus suspicious visitors last 7 day/.test(kp),/Clicks \(window\)/.test(tb),/\/users 3 0 0 n\/a 5 \$5 est\. \$1 est\./.test(tb)||tb],[true,true,true,true,true]);
  }
 }
 
@@ -694,6 +697,20 @@ for(const sd of ['1','0']){
  await sleep(300);
  const st=await (await fetch('http://127.0.0.1:8142/api/stats?site=pt',{headers:H})).json();pt.kill();
  check('PATH_ALLOW ignores spaces; /loan keeps /loan, /loan/rates, /loan-calculators but not /loans',st.pages.map(p=>p.path).sort(),['/(other)','/loan','/loan-calculators','/loan/rates','/mortgage']);
+}
+// ---- v0.20: bounded event-loop stall while another process holds the database lock
+{const dbl='/tmp/cp-test-lock-'+Date.now()+'.db';
+ const pl=await boot(8141,{...SEC},dbl);await sleep(300);
+ await fetch('http://127.0.0.1:8141/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'lk',u:'/',n:'pageview'})});await sleep(300);
+ const other=new DatabaseSync(dbl);other.exec('begin exclusive');
+ let worst=0,stop=false;
+ const ping=(async()=>{while(!stop){const t0=Date.now();await fetch('http://127.0.0.1:8141/api/health',{headers:H});worst=Math.max(worst,Date.now()-t0);await sleep(10)}})();
+ const sent=[];for(let b=0;b<8;b++){sent.push(...Array.from({length:25},(_,k)=>fetch('http://127.0.0.1:8141/e',{method:'POST',headers:{'user-agent':'t'+(b*25+k)},body:JSON.stringify({s:'lk',u:'/',n:'pageview',i:'lockvisitor'+(b*25+k)+'abc'})}).then(r=>r.status).catch(()=>0)));await sleep(150)}
+ await sleep(500);other.exec('rollback');other.close();
+ const codes=await Promise.all(sent);stop=true;await ping;
+ const hl=await (await fetch('http://127.0.0.1:8141/api/health',{headers:H})).json();pl.kill();
+ check('lock held by another process for ~2 s under load: health answers within 400 ms at worst (bounded stall), loop lag max reported under 400 ms, every event gets an answer',[worst<400,hl.loop_lag_ms.max<400,codes.every(c=>c==204||c==500||c==429)],[true,true,true]);
+ console.log('  (worst health latency '+worst+' ms, loop lag max '+hl.loop_lag_ms.max+' ms)');
 }
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);

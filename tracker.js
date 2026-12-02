@@ -71,10 +71,11 @@
     });
     accessor = true;
   } catch (e) {}
-  var late = accessor && document.readyState === 'loading';
+  // 'interactive' covers defer scripts, which run after parsing but before DOMContentLoaded.
+  var late = accessor && document.readyState !== 'complete';
   bridge(!late);
   if (late) {
-    // Page still parsing: let a later Umami script load first. Without an Umami script tag the stub
+    // Page not finished loading (parsing, or running deferred scripts): let a later Umami script load first. Without an Umami script tag the stub
     // goes in once parsing ends; with one (it may be async) it goes in on load, if Umami never came.
     var stubIn = function () { bridge(true); };
     document.addEventListener('DOMContentLoaded', function () {
