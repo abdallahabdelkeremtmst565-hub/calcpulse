@@ -1,13 +1,13 @@
 {
   "name": "calcpulse",
-  "version": "0.21.6",
+  "version": "0.21.7",
   "description": "Cookieless, zero-dependency analytics for calculator sites: funnel, field drop-off, source quality, offer-click revenue.",
   "type": "module",
   "license": "MIT",
   "scripts": {
     "start": "node --no-warnings --experimental-sqlite server.mjs",
     "genkey": "node --no-warnings --experimental-sqlite server.mjs --genkey",
-    "test": "node --no-warnings --experimental-sqlite test.mjs"
+    "test": "sh run_tests.sh"
   },
   "engines": {
     "node": ">=22.5"
