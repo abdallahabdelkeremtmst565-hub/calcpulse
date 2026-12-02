@@ -126,12 +126,12 @@ cat > "$D/pageM.html" <<HTML
 $INPUT
 $(ready_script bridge-m)
 HTML
-UF="$D/umami-real.js" node --no-warnings --input-type=module -e "
+UF="$D/umami-real.js" node --no-warnings --experimental-sqlite --input-type=module -e "
 import http from 'node:http';import fs from 'node:fs';
 http.createServer((q,r)=>{const d=Number(new URL(q.url,'http://x').searchParams.get('d')||0);setTimeout(()=>{r.writeHead(200,{'content-type':'text/javascript'});r.end(fs.readFileSync(process.env.UF))},d)}).listen(8086,'127.0.0.1');" & DLY=$!
 (cd "$D" && python3 -m http.server 8085 --bind 127.0.0.1 >/dev/null 2>&1) & STATIC=$!
-DB="$D/db" PORT=8090 PATH_ALLOW='*' ALLOW_BOTS=1 TOKEN=$(openssl rand -hex 24) SECRET=$(openssl rand -hex 24) node --no-warnings server.mjs >/dev/null 2>&1 & SRV=$!
-ULOG="$D/umami.log" node --no-warnings --input-type=module -e "
+DB="$D/db" PORT=8090 PATH_ALLOW='*' ALLOW_BOTS=1 TOKEN=$(openssl rand -hex 24) SECRET=$(openssl rand -hex 24) node --no-warnings --experimental-sqlite server.mjs >/dev/null 2>&1 & SRV=$!
+ULOG="$D/umami.log" node --no-warnings --experimental-sqlite --input-type=module -e "
 import http from 'node:http';import fs from 'node:fs';
 http.createServer((q,r)=>{let b='';q.on('data',c=>b+=c);q.on('end',()=>{
   if(q.url=='/api/send'){try{const p=JSON.parse(b).payload;fs.appendFileSync(process.env.ULOG,p.website+' '+p.name+'\n')}catch{}}
@@ -141,7 +141,7 @@ for P in A B C D E F G H I J K L M; do
   google-chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --user-data-dir="$D/prof$P" --virtual-time-budget=8000 --dump-dom "http://127.0.0.1:8085/page$P.html" >/dev/null 2>&1 || true
 done
 sleep 1
-DB="$D/db" ULOG="$D/umami.log" node --no-warnings --input-type=module -e "
+DB="$D/db" ULOG="$D/umami.log" node --no-warnings --experimental-sqlite --input-type=module -e "
 import {DatabaseSync} from 'node:sqlite';import fs from 'node:fs';
 const db=new DatabaseSync(process.env.DB);
 let bad=0;

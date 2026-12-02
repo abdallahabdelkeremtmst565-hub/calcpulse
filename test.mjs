@@ -4,7 +4,7 @@ const R=[];const check=(n,a,b)=>R.push([n,a,b]);const sleep=ms=>new Promise(r=>s
 import crypto from 'node:crypto';
 // Fresh random credentials every run: no secret literals live in the repo.
 const SEC={TOKEN:crypto.randomBytes(24).toString('hex'),SECRET:crypto.randomBytes(24).toString('hex'),MAX_EVENTS_PER_VISITOR_DAY:'0',PATH_ALLOW:'*'};
-const boot=async(port,env,db)=>{const p=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:String(port),STATS_CACHE_SECONDS:'0',DB:db||'/tmp/cp-test-'+port+'-'+Date.now()+'.db',...env},stdio:['ignore','ignore','ignore']});await sleep(1200);return p};
+const boot=async(port,env,db)=>{const p=spawn('node',['--no-warnings','--experimental-sqlite','server.mjs'],{env:{...process.env,PORT:String(port),STATS_CACHE_SECONDS:'0',DB:db||'/tmp/cp-test-'+port+'-'+Date.now()+'.db',...env},stdio:['ignore','ignore','ignore']});await sleep(1200);return p};
 const GPX=crypto.randomBytes(16).toString('hex'),PX={'x-proxy-secret':GPX};
 const H={authorization:'Bearer '+SEC.TOKEN};
 
@@ -86,7 +86,7 @@ p2.kill();
 
 // ---- weak secrets are refused
 for(const [tk,sc] of [['a'.repeat(32),SEC.SECRET],[SEC.TOKEN,SEC.TOKEN],['changemechangeme12345',SEC.SECRET],['abababababababababab',SEC.SECRET],[SEC.TOKEN,'password-password-1234'],['0123456789012345',SEC.SECRET]]){ // secret-hook: allow (intentionally weak value, must be refused)
- const pw=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:'8195',DB:'/tmp/cp-test-w.db',TOKEN:tk,SECRET:sc},stdio:'ignore'});
+ const pw=spawn('node',['--no-warnings','--experimental-sqlite','server.mjs'],{env:{...process.env,PORT:'8195',DB:'/tmp/cp-test-w.db',TOKEN:tk,SECRET:sc},stdio:'ignore'});
  check('refuses weak or equal secrets: '+tk.slice(0,12)+'/'+sc.slice(0,8),await new Promise(r=>pw.on('exit',r)),1)}
 // ---- delivery: valid event 204 and stored, filtered event 204, database failure 500
 const ddb='/tmp/cp-test-del-'+Date.now()+'.db';const p5=await boot(8194,{...SEC},ddb);
@@ -99,7 +99,7 @@ check('failed database write returns 500, not 204',(await send5({n:'pageview'}))
 p5.kill();
 
 // ---- secrets are required
-const p3=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:'8197',DB:'/tmp/cp-test-x.db',TOKEN:'',SECRET:'dev'},stdio:'ignore'}); // secret-hook: allow (intentionally weak value, must be refused)
+const p3=spawn('node',['--no-warnings','--experimental-sqlite','server.mjs'],{env:{...process.env,PORT:'8197',DB:'/tmp/cp-test-x.db',TOKEN:'',SECRET:'dev'},stdio:'ignore'}); // secret-hook: allow (intentionally weak value, must be refused)
 const code=await new Promise(r=>p3.on('exit',r));check('refuses to start without strong TOKEN and SECRET',code,1);
 
 // ---- retention: old events are deleted at start
@@ -138,7 +138,7 @@ for(const way of ['calcpulse','umami-old-name','umami-new-name']){
  check('every event of one page load carries the same visit id',new Set(sent2.map(x=>x.i)).size,1)}
 
 // ---- genkey: fresh secrets are generated, not invented
-{const g=spawn('node',['--no-warnings','server.mjs','--genkey'],{env:{...process.env},stdio:['ignore','pipe','ignore']});
+{const g=spawn('node',['--no-warnings','--experimental-sqlite','server.mjs','--genkey'],{env:{...process.env},stdio:['ignore','pipe','ignore']});
  let out='';g.stdout.on('data',c=>out+=c);const gcode=await new Promise(r=>g.on('exit',r));
  const tk=(out.match(/^TOKEN=([0-9a-f]{48})$/m)||[])[1],sk=(out.match(/^SECRET=([0-9a-f]{48})$/m)||[])[1];
  check('genkey prints two distinct 48-hex secrets and exits 0',[gcode,!!tk,!!sk,tk!==sk],[0,true,true,true]);
@@ -159,7 +159,7 @@ for(const way of ['calcpulse','umami-old-name','umami-new-name']){
  check('missing origin is rejected when ORIGINS is set',(await postO(null)).status,403);
  check('unparseable origin is rejected',(await postO('not a url')).status,403);
  po.kill();
- const pb=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:'8190',DB:'/tmp/cp-test-badorigin.db',...SEC,ORIGINS:'https://good.example,::bad::'},stdio:'ignore'});
+ const pb=spawn('node',['--no-warnings','--experimental-sqlite','server.mjs'],{env:{...process.env,PORT:'8190',DB:'/tmp/cp-test-badorigin.db',...SEC,ORIGINS:'https://good.example,::bad::'},stdio:'ignore'});
  check('a bad ORIGINS entry refuses to start',await new Promise(r=>pb.on('exit',r)),1)}
 
 // ---- VID_RETENTION_DAYS validation: the effective window is reported in the
@@ -339,7 +339,7 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
 
 
 // ---- v0.11: TRUST_PROXY needs PROXY_SECRET, stats cache, path cap, per-site cap, row cap, CSV stream
-{const pt=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:'8180',DB:'/tmp/cp-test-tp.db',...SEC,TRUST_PROXY:'1'},stdio:'ignore'});
+{const pt=spawn('node',['--no-warnings','--experimental-sqlite','server.mjs'],{env:{...process.env,PORT:'8180',DB:'/tmp/cp-test-tp.db',...SEC,TRUST_PROXY:'1'},stdio:'ignore'});
  check('TRUST_PROXY=1 without PROXY_SECRET refuses to start',await new Promise(r=>pt.on('exit',r)),1)}
 {const pc=await boot(8179,{...SEC,STATS_CACHE_SECONDS:'60',MAX_EVENTS_PER_SITE_DAY:'6'});
  const pe2=(u)=>fetch('http://127.0.0.1:8179/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'cc',u,n:'pageview'})});
@@ -534,22 +534,22 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  pm.kill()}
 
 {const cwd='/tmp/cp-cwd-'+Date.now();fs.mkdirSync(cwd);
- const pc=spawn('node',['--no-warnings',process.cwd()+'/server.mjs'],{cwd,env:{...process.env,PORT:'8158',DB:cwd+'/x.db',...SEC},stdio:['ignore','ignore','ignore']});await sleep(1200);
+ const pc=spawn('node',['--no-warnings','--experimental-sqlite',process.cwd()+'/server.mjs'],{cwd,env:{...process.env,PORT:'8158',DB:cwd+'/x.db',...SEC},stdio:['ignore','ignore','ignore']});await sleep(1200);
  const d=await fetch('http://127.0.0.1:8158/',{headers:H}).then(async r=>[r.status,(await r.text()).includes('<title')]).catch(()=>[0,false]);
  const dj=await fetch('http://127.0.0.1:8158/dash.js').then(r=>r.status).catch(()=>0),tj=await fetch('http://127.0.0.1:8158/t.js').then(r=>r.status).catch(()=>0);
  check('started from another working directory: dashboard, dash.js and tracker are served',[d,dj,tj],[[200,true],200,200]);
  pc.kill()}
 {const base='/tmp/cp-miss-'+Date.now();fs.mkdirSync(base);fs.copyFileSync('server.mjs',base+'/server.mjs');fs.copyFileSync('tracker.js',base+'/tracker.js');
- const pm=spawnSync('node',['--no-warnings',base+'/server.mjs'],{env:{...process.env,PORT:'8157',DB:base+'/x.db',...SEC},encoding:'utf8',timeout:8000});
+ const pm=spawnSync('node',['--no-warnings','--experimental-sqlite',base+'/server.mjs'],{env:{...process.env,PORT:'8157',DB:base+'/x.db',...SEC},encoding:'utf8',timeout:8000});
  check('missing static files: start-up fails at once with a clear message',[pm.status,/dash\.html is missing/.test(pm.stderr)],[1,true]);}
 
 {const dbb='/tmp/cp-test-boot-'+Date.now()+'.db';
  {const d=new DatabaseSync(dbb);d.exec('create table z(x)');d.close()}
  const lk=new DatabaseSync(dbb);lk.exec('begin exclusive');
  const t0=Date.now();
- const pb=spawnSync('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:'8156',DB:dbb,BOOT_LOCK_WAIT_S:'1',...SEC},encoding:'utf8',timeout:15000});
+ const pb=spawnSync('node',['--no-warnings','--experimental-sqlite','server.mjs'],{env:{...process.env,PORT:'8156',DB:dbb,BOOT_LOCK_WAIT_S:'1',...SEC},encoding:'utf8',timeout:15000});
  check('locked database at boot: exits with a clear message after the wait, no stack trace',[pb.status,/Cannot start: the database/.test(pb.stderr),/\n\s+at /.test(pb.stderr),Date.now()-t0>=900],[1,true,false,true]);
- const pr=spawn('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:'8156',DB:dbb,BOOT_LOCK_WAIT_S:'6',...SEC},stdio:['ignore','ignore','ignore']});
+ const pr=spawn('node',['--no-warnings','--experimental-sqlite','server.mjs'],{env:{...process.env,PORT:'8156',DB:dbb,BOOT_LOCK_WAIT_S:'6',...SEC},stdio:['ignore','ignore','ignore']});
  await sleep(1000);lk.exec('rollback');lk.close();await sleep(1500);
  const up=await fetch('http://127.0.0.1:8156/api/health',{headers:H}).then(r=>r.status).catch(()=>0);
  check('a lock released within the wait: the server starts normally',up,200);
@@ -603,7 +603,7 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  ps.kill()}
 
 {const dbn='/tmp/cp-test-bootnum-'+Date.now()+'.db';
- const pn=spawnSync('node',['--no-warnings','server.mjs'],{env:{...process.env,PORT:'8152',DB:dbn,BOOT_LOCK_WAIT_S:'abc',BUSY_TIMEOUT_MS:'-5',...SEC},encoding:'utf8',timeout:2500,killSignal:'SIGKILL'});
+ const pn=spawnSync('node',['--no-warnings','--experimental-sqlite','server.mjs'],{env:{...process.env,PORT:'8152',DB:dbn,BOOT_LOCK_WAIT_S:'abc',BUSY_TIMEOUT_MS:'-5',...SEC},encoding:'utf8',timeout:2500,killSignal:'SIGKILL'});
  check('invalid BOOT_LOCK_WAIT_S / BUSY_TIMEOUT_MS fall back to defaults with a warning',[/BOOT_LOCK_WAIT_S="abc" is not a number/.test(pn.stderr),/BUSY_TIMEOUT_MS="-5" is not a number/.test(pn.stderr)],[true,true]);}
 check('dashboard script compiles (dash.js, tracker.js)',(()=>{try{new vm.Script(fs.readFileSync('dash.js','utf8'));new vm.Script(fs.readFileSync('tracker.js','utf8'));return true}catch(e){return String(e)}})(),true);
 
@@ -792,10 +792,12 @@ for(const hdr of ['1','0']){
 {const dbt='/tmp/cp-test-ties-'+Date.now()+'.db';
  {const d=new DatabaseSync(dbt);d.exec('create table ev(id integer primary key,ts integer,site text,path text,name text,ref text,dev text,vid text,props text,vis text)');
   const ins=d.prepare('insert into ev(ts,site,path,name,ref,dev,vid,props,vis) values(?,?,?,?,?,?,?,?,?)');const now=Date.now()-1000;
-  d.exec('begin');for(let i=0;i<30;i++)ins.run(now,'tie','/p','pageview','x','desktop','tv'+i,null,'v'+i);d.exec('commit');d.close()}
+  d.exec('begin');for(let i=0;i<30;i++)ins.run(now,'tie','/p'+String(i).padStart(2,'0'),'pageview','x','desktop','tv'+i,null,'v'+i);d.exec('commit');d.close()}
  const pt2=await boot(8134,{...SEC,MAX_FUNNEL_ROWS:'10'},dbt);
  const a=await (await fetch('http://127.0.0.1:8134/api/stats?site=tie',{headers:H})).json(),b=await (await fetch('http://127.0.0.1:8134/api/stats?site=tie',{headers:H})).json();pt2.kill();
  check('funnel budget with 30 events on one timestamp: exactly the 10 newest by (ts, id) are read, same every time, flagged partial',[a.f.pv,b.f.pv,a.partial],[10,10,true]);
+ const kept=x=>(x.pages||[]).filter(p=>p.w>0).map(p=>p.path).sort().join(','),want=Array.from({length:10},(_,i)=>'/p'+(20+i)).join(',');
+ check('tied-timestamp funnel retains exactly the 10 highest event ids (/p20../p29), identical on every read',[kept(a),kept(b)],[want,want]);
 }
 // ---- v0.21.2: WAL with an active reader (checkpoint cannot truncate, nothing breaks) and a consistent online backup
 {const dbw='/tmp/cp-test-walrd-'+Date.now()+'.db',bk='/tmp/cp-test-walbk-'+Date.now()+'.db';
@@ -814,6 +816,13 @@ for(const hdr of ['1','0']){
  const copy=new DatabaseSync(bk);const ic=copy.prepare('pragma integrity_check').get().integrity_check,nb=copy.prepare("select count(*) n from ev where site='wr'").get().n;copy.close();
  const hz=await (await fetch('http://127.0.0.1:8133/api/health',{headers:H})).json();pr.kill();
  check('WAL with an active reader: events stored, reader keeps its snapshot, no maintenance failure; online backup is consistent (integrity ok, 20..40 events)',[codes.every(c=>c==204),before,stillSeen,hz.counters.maintainFailed||0,ic,nb>=20&&nb<=40],[true,200,200,0,'ok',true]);
+}
+// ---- v0.21.3: a synchronous Worker constructor error is caught, retried with backoff, and stats recover
+{const pc2=await boot(8132,{...SEC,CP_TEST_HOOKS:'1',CP_TEST_CTOR_THROWS:'2',STATS_WORKER_BACKOFF_MS:'5',STATS_WORKER_MAX_FAILURES:'5'});
+ await sleep(400);const st=async()=>fetch('http://127.0.0.1:8132/api/stats?site=ct',{headers:H});
+ const ev=await fetch('http://127.0.0.1:8132/e',{method:'POST',headers:{'user-agent':'c'},body:JSON.stringify({s:'ct',u:'/',n:'pageview'})}).then(r=>r.status);
+ await sleep(300);const s1=await st(),hz=await (await fetch('http://127.0.0.1:8132/api/health',{headers:H})).json();pc2.kill();
+ check('constructor throws twice: server stays up, events still stored, stats answer 200 after the retries, restarts counted',[ev,s1.status,hz.counters.statsWorkerRestarts>=2,hz.counters.statsWorkerGaveUp||0],[204,200,true,0]);
 }
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);

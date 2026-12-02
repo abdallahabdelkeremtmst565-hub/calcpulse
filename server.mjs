@@ -621,9 +621,11 @@ const scheduleStatsWorker = () => {
   statsRestartTimer = setTimeout(() => { statsRestartTimer = null; startStatsWorker(); }, delay);
   statsRestartTimer.unref();
 };
+let ctorThrows = 0;
 const startStatsWorker = () => {
   let w;
   try {
+    if (process.env.CP_TEST_HOOKS === '1' && ctorThrows < Number(process.env.CP_TEST_CTOR_THROWS || 0)) { ctorThrows++; throw new Error('test: constructor error'); } // test hook
     w = new Worker(new URL('./stats-worker.mjs', import.meta.url), { workerData: { dbPath: process.env.DB || 'calcpulse.db' } });
   } catch (e) { console.error('stats worker could not start:', e.message); statsWorker = null; failWaiters(e); return scheduleStatsWorker(); }
   w.unref();
@@ -793,7 +795,7 @@ http.createServer((q, r) => {
   if (u.pathname == '/api/health') {
     let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return r.end(JSON.stringify({ ok: true, version: '0.21.2', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, loop_lag_ms: { p99: +(loopLag.percentile(99) / 1e6).toFixed(1), max: +(loopLag.max / 1e6).toFixed(1) }, counters: C }));
+    return r.end(JSON.stringify({ ok: true, version: '0.21.3', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, loop_lag_ms: { p99: +(loopLag.percentile(99) / 1e6).toFixed(1), max: +(loopLag.max / 1e6).toFixed(1) }, counters: C }));
   }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);
