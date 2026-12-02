@@ -1,6 +1,6 @@
 {
   "name": "calcpulse",
-  "version": "0.21.5",
+  "version": "0.21.6",
   "description": "Cookieless, zero-dependency analytics for calculator sites: funnel, field drop-off, source quality, offer-click revenue.",
   "type": "module",
   "license": "MIT",

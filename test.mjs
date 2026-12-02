@@ -267,7 +267,7 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
   fields:[{path:'/other',f:'rate',n:1}],
   f:{pv:7,start:4,res:3,cta:1},
   ins:[{t:'good',m:'/calc earns the most from offer clicks: $0.5 estimated in the last 7 day(s) ($0.5 with suspicious visitors left out), $83.33 estimated per 1,000 visitors over the same days. Keep the offer slot here.'},{t:'warn',m:'Mobile finishes calculations 33% less than desktop. Test the calculator on a phone.'},{t:'warn',m:'Most people quit at field "rate" on /other (1 exits). Simplify or add a hint there.'}],
-  cpc:0.5,idwin:7,partial:false,flood:false};
+  cpc:0.5,idwin:7,partial:false,funnelFloor:null,flood:false};
  check('golden: stats output for a fixed dataset is unchanged',gold,expected)}
 
 
@@ -590,6 +590,15 @@ const mkctx=(sent,extra={})=>{const L={},timers=[];const ctx={navigator:{sendBea
  const raw=JSON.stringify(got);
  check('path redaction: no query value, name, email or id from the test inputs reaches the stats',['jane','ahmed','ORD-12345','98765','48213','a1b2c3d4e5','token','email'].filter(x=>raw.toLowerCase().includes(x.toLowerCase())),[]);
  pn.kill()}
+// ---- v0.21.6: percent-encoded and mixed-case identifiers under both PATH_REDACT settings
+{const encIn=['/u/jane%40example.com','/u/JANE%40EXAMPLE.COM','/go%3Femail%3Da','/go%3femail%3Da','/go%3FEMAIL%3dA','/x%2540y','/x%2540Y','/a%3D1','/q%26z','/c%23f','/c%23F','/loan?email=jane@x.com','/ok'];
+ const runEnc=async(port,red)=>{const p=await boot(port,{...SEC,PATH_REDACT:red,RATE_PER_MIN:'1000',SITE_RATE_PER_MIN:'1000'});
+  for(const u of encIn)await fetch('http://127.0.0.1:'+port+'/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'en',u,n:'pageview'})});
+  await sleep(400);const s=await (await fetch('http://127.0.0.1:'+port+'/api/stats?site=en',{headers:H})).json();p.kill();return s.pages.map(x=>x.path).sort()};
+ const on=await runEnc(8127,'1'),off=await runEnc(8128,'0');
+ check('PATH_REDACT on: percent-encoded and mixed-case emails, query separators and double-encoded @ never reach storage (stored as :id or /(other)); a real query string becomes /(other)',[on,/jane|example|email|%40|%3f|%3d|%26|%23|%2540/i.test(on.join(' '))],[['/(other)','/:id','/ok','/u/:id'].sort(),false]);
+ check('PATH_REDACT=0 keeps encoded paths as sent (documented limit: the pattern check is off), but a real query string still becomes /(other) and no decoded email appears',[off.includes('/u/jane%40example.com'),off.includes('/u/JANE%40EXAMPLE.COM'),off.includes('/(other)'),off.some(x=>x.includes('?')||x.includes('@'))],[true,true,true,false]);
+}
 // ---- v0.21.5: PATH_MASK_AFTER stays active when PATH_REDACT=0 (only the id-pattern check is off)
 {const pr0=await boot(8129,{...SEC,PATH_REDACT:'0',PATH_MASK_AFTER:'/users,customers'});
  const en0=u=>fetch('http://127.0.0.1:8129/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'nr',u,n:'pageview'})});
@@ -753,8 +762,8 @@ for(const hdr of ['1','0']){
   d.exec('begin');const now=Date.now();
   for(let i=0;i<150000;i++){const v='v'+(i%30000);ins.run(now-(i%5000)*1000,'big','/p'+(i%40),i%7==0?'calc_start':i%11==0?'calc_result':'pageview','https://r'+(i%90)+'.example/','desktop',v,null,'vis'+(i%60000))}
   d.exec('commit');d.close()}
- const pw=await boot(8138,{...SEC,PATH_ALLOW:'*',RATE_PER_MIN:'100000',SITE_RATE_PER_MIN:'100000',MAX_ROWS:'5000000',MAX_EVENTS_PER_SITE_DAY:'100000000',STATS_QUEUE_MAX:'2'},dbw);
  for(let attempt=0;;attempt++){ // the timing bars are load-sensitive (414 ms seen on a loaded box): the whole burst is retried once, then the result stands
+ const pw=await boot(8138,{...SEC,PATH_ALLOW:'*',RATE_PER_MIN:'100000',SITE_RATE_PER_MIN:'100000',MAX_ROWS:'5000000',MAX_EVENTS_PER_SITE_DAY:'100000000',STATS_QUEUE_MAX:'2'},dbw); // a fresh server per attempt: the loop-lag max starts from zero, so a retry is a new measurement and cannot hide a slow first run
  let worst=0,stop=false;
  const ping=(async()=>{while(!stop){const t0=Date.now();await fetch('http://127.0.0.1:8138/api/health',{headers:H});worst=Math.max(worst,Date.now()-t0);await sleep(5)}})();
  const t0=Date.now();
@@ -763,10 +772,9 @@ for(const hdr of ['1','0']){
  const sc=await Promise.all(statsP),ec=await Promise.all(evs);stop=true;await ping;const dt=Date.now()-t0;
  const hz=await (await fetch('http://127.0.0.1:8138/api/health',{headers:H})).json();
  console.log('  (stats burst took '+dt+' ms, worst health latency '+worst+' ms, loop lag max '+hz.loop_lag_ms.max+' ms, stats statuses '+sc+', event statuses '+[...new Set(ec)])
- if(!(worst<600&&hz.loop_lag_ms.max<600)&&attempt==0){console.log('  (timing bar missed, retrying the burst once)');continue}
+ if(!(worst<600&&hz.loop_lag_ms.max<600)&&attempt==0){pw.kill();await sleep(300);console.log('  (timing bar missed ('+worst+' ms health, '+hz.loop_lag_ms.max+' ms loop lag), retrying once on a fresh server)');continue}
  check('stats in a worker: events stored (204) while stats run, the bounded queue answers 503 beyond '+2+', health stays under 600 ms (one retry of the burst under load), loop lag under 600 ms',[ec.every(c=>c==204),sc.filter(c=>c==200).length>=2,sc.filter(c=>c==503).length>=1,sc.every(c=>c==200||c==503),worst<600,hz.loop_lag_ms.max<600],[true,true,true,true,true,true]);
- break}
- pw.kill();
+ pw.kill();break}
 }
 // ---- v0.21.1/2: a worker that dies hard is replaced with backoff, waiters are rejected, slots do not leak, repeated failure gives up
 {const pk=await boot(8137,{...SEC,CP_TEST_HOOKS:'1',STATS_QUEUE_MAX:'2',STATS_CACHE_SECONDS:'0',STATS_WORKER_BACKOFF_MS:'1',STATS_WORKER_MAX_FAILURES:'50'});
@@ -852,6 +860,10 @@ for(const hdr of ['1','0']){
  const ks=x=>(x.pages||[]).filter(p=>p.w>0).map(p=>p.path).sort().join(',');
  // the 10 newest by (ts,id) are ids 18..27: v4 loses its pageview (orphan steps are not a session), v5/v6/v7 keep every row
  check('tied timestamps across mixed steps: retained events are ids 18..27 (sessions /m5,/m6,/m7), transitions pv 3, start 3, result 1, cta 0, partial, same on every read',[ks(a),a.f.pv,a.f.start,a.f.res,a.f.cta,a.partial,JSON.stringify(a.f)==JSON.stringify(b.f)],['/m5,/m6,/m7',3,3,1,0,true,true]);
+ {const rd=new DatabaseSync(dbm,{readOnly:true}),fl=a.funnelFloor,fl11=c.funnelFloor;
+  const ids=f=>rd.prepare("select id from ev where site='mix' and name in ('pageview','calc_start','calc_result','cta_click') and (ts>? or (ts=? and id>=?)) order by id").all(f.ts,f.ts,f.id).map(r=>r.id);
+  // the floor the server reports, applied to the database, selects exactly these row ids
+  check('tied timestamps: the funnel floor is (ts of the tied rows, id 18) and selects exactly db ids 18..27; budget 11 gives floor id 17 and ids 17..27',[typeof fl.ts=='number',fl.id,ids(fl).join(','),fl11.id,ids(fl11).join(','),fl11.ts==fl.ts],[true,18,'18,19,20,21,22,23,24,25,26,27',17,'17,18,19,20,21,22,23,24,25,26,27',true]);rd.close();}
  // exact boundary: budget 10 starts at id 18 (id 17, v4's pageview, is out); budget 11 starts at id 17 (v4 becomes a session). The ids 28-30 with an older ts never enter, so the cut is by (ts desc, id desc), not by id alone.
  check('tied-timestamp boundary is exact: budget 11 adds exactly id 17 (/m4: pv 4, start 4, result 2, cta 1) and never the older-ts rows /m8',[ks(c),c.f.pv,c.f.start,c.f.res,c.f.cta,ks(a).includes('/m8')],['/m4,/m5,/m6,/m7',4,4,2,1,false]);
 }

@@ -44,11 +44,12 @@ export function computeStats(db, s, X) {
   // past that the figures cover only those newest rows and the payload says partial.
   const FN = "name in ('pageview','calc_start','calc_result','cta_click')";
   const nFun = g("select count(*) n from ev where site=? and " + LIVE + " and " + FN)[0].n;
-  let partial = false, FLOOR = '';
+  let partial = false, FLOOR = '', floor = null; // floor: the oldest (ts, id) the funnel reads when partial
   if (nFun > MAX_FUNNEL_ROWS) {
     partial = true;
     // Total order (ts, then id) so rows with the same timestamp cannot make the cutoff, or the row count, vary.
     const t = g("select ts, id from ev where site=? and " + LIVE + " and " + FN + " order by ts desc, id desc limit 1 offset " + (MAX_FUNNEL_ROWS - 1))[0];
+    if (t) floor = { ts: Number(t.ts), id: Number(t.id) };
     if (t) FLOOR = " and (ts > " + Number(t.ts) + " or (ts = " + Number(t.ts) + " and id >= " + Number(t.id) + "))";
   }
   const of = {};
@@ -147,5 +148,5 @@ export function computeStats(db, s, X) {
     clicksFromHeavy: g("select count(*) n from ev where site=? and name='cta_click' and " + LIVE + " and vid in (select vid from ev where site=? and " + LIVE + " group by vid having count(*) > " + heavy + ")", s)[0].n,
     refused: { visitorCap: C.visitorCapped, dailyCap: C.dropped, perAddressShare: C.ipCapped, rateLimited: C.limited, siteRateLimited: C.siteLimited, unknownSites: C.rejectedSites, rejectedOrigins: C.rejectedOrigins, intakePaused: C.intakePaused, writeFailures: C.writeFailed },
   };
-  return JSON.stringify({ intake: 'unverified-browser-events', tot, signals, series, pages, src, dev, buckets, fields, f, ins, cpc: CPC, idwin: VID_RETENTION_DAYS, partial, flood: Date.now() - floodAt < 36e5 });
+  return JSON.stringify({ intake: 'unverified-browser-events', tot, signals, series, pages, src, dev, buckets, fields, f, ins, cpc: CPC, idwin: VID_RETENTION_DAYS, partial, funnelFloor: floor, flood: Date.now() - floodAt < 36e5 });
 }
