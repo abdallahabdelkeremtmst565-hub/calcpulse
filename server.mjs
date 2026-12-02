@@ -291,7 +291,7 @@ const vacuumIfFull = async (sync) => {
   finally { vacBusy = false; }
   checkDbSize();
 };
-if (!process.env.PATH_ALLOW) console.error('Notice: PATH_ALLOW is not set, so no page paths are stored: every page is counted as /(other). List the pages to keep (PATH_ALLOW=/loan,/mortgage), or set PATH_ALLOW=* to store all paths after redaction.');
+if (!(process.env.PATH_ALLOW || '').trim()) console.error('Notice: PATH_ALLOW is not set, so no page paths are stored: every page is counted as /(other). List the pages to keep (PATH_ALLOW=/loan,/mortgage), or set PATH_ALLOW=* to store all paths after redaction.');
 let logged = {};
 let maintainFailed = 0;
 const maintain = first => {
@@ -354,8 +354,9 @@ const release = site => pending.set(site, Math.max(0, (pending.get(site) || 1) -
 const PATH_REDACT = process.env.PATH_REDACT !== '0';
 // PATH_ALLOW is required to store any path: unset stores none (every page becomes '/(other)'); PATH_ALLOW=* keeps all paths
 // (pattern redaction still applies).
-const PATH_ALLOW_ALL = process.env.PATH_ALLOW === '*';
-const PATH_ALLOW = process.env.PATH_ALLOW && !PATH_ALLOW_ALL ? process.env.PATH_ALLOW.split(',').map(x => x.trim()).filter(Boolean) : null;
+const PATH_ALLOW_RAW = (process.env.PATH_ALLOW || '').trim();
+const PATH_ALLOW_ALL = PATH_ALLOW_RAW === '*';
+const PATH_ALLOW = PATH_ALLOW_RAW && !PATH_ALLOW_ALL ? PATH_ALLOW_RAW.split(',').map(x => x.trim()).filter(Boolean) : null;
 // What counts as an id: an encoded @ ? # = & (an email or a query string hidden in the path),
 // 5+ digits, 1-6 letters then 3+ digits (ORD-12345, id98765), 16+ hex, a UUID, a 24+ character token (letters, digits, underscore) with a
 // digit, or an 8-23 character mix that switches between letters and digits 3+ times (a1b2c3d4e5).
@@ -841,7 +842,7 @@ http.createServer((q, r) => {
   if (u.pathname == '/api/health') {
     let mb = 0; try { mb = fs.statSync(process.env.DB || 'calcpulse.db').size / 1048576; } catch {}
     r.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    return r.end(JSON.stringify({ ok: true, version: '0.19.0', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, loop_lag_ms: { p99: +(loopLag.percentile(99) / 1e6).toFixed(1), max: +(loopLag.max / 1e6).toFixed(1) }, counters: C }));
+    return r.end(JSON.stringify({ ok: true, version: '0.19.1', uptime_s: Math.round(process.uptime()), db_mb: +mb.toFixed(2), intake_paused: dbFull, loop_lag_ms: { p99: +(loopLag.percentile(99) / 1e6).toFixed(1), max: +(loopLag.max / 1e6).toFixed(1) }, counters: C }));
   }
   if (u.pathname == '/api/stats') return handleStats(q, r, u);
   if (u.pathname == '/export.csv') return handleExport(q, r, u);

@@ -688,5 +688,12 @@ for(const sd of ['1','0']){
  const sn=await (await fetch('http://127.0.0.1:8143/api/stats?site=np',{headers:H})).json();pn0.kill();
  check('without PATH_ALLOW no path is stored: every page is counted as /(other)',[sn.pages.map(p=>p.path),sn.pages[0].n],[['/(other)'],2]);
 }
+// ---- v0.19.1: PATH_ALLOW trimming and sibling matching
+{const pt=await boot(8142,{...SEC,PATH_ALLOW:' /loan , /mortgage '});
+ for(const u of ['/loan','/loan/rates','/loan-calculators','/loans','/mortgage','/other'])await fetch('http://127.0.0.1:8142/e',{method:'POST',headers:{'user-agent':'t'},body:JSON.stringify({s:'pt',u,n:'pageview'})});
+ await sleep(300);
+ const st=await (await fetch('http://127.0.0.1:8142/api/stats?site=pt',{headers:H})).json();pt.kill();
+ check('PATH_ALLOW ignores spaces; /loan keeps /loan, /loan/rates, /loan-calculators but not /loans',st.pages.map(p=>p.path).sort(),['/(other)','/loan','/loan-calculators','/loan/rates','/mortgage']);
+}
 let bad=0;for(const [n,a,b] of R){const x=JSON.stringify(a)!==JSON.stringify(b);if(x){bad++;console.log('FAIL',n,'got',JSON.stringify(a),'want',JSON.stringify(b))}}
 console.log(bad?'FAILED':'ALL PASSED ('+R.length+' checks)');process.exit(bad?1:0);
